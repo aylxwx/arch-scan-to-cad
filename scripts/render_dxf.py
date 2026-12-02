@@ -2205,6 +2205,54 @@ def draw_slabs_layer(msp, floor: dict, x_map: dict[str, float], y_map: dict[str,
                 add_text(msp, ln, (tx, y_ln), lbl_h, "SLAB_TEXT", align=TextEntityAlignment.MIDDLE_CENTER)
 
 
+def _build_default_disclaimer_lines(ir: dict) -> list[str]:
+    """Build universal material-faithfulness disclaimer dynamically from IR materials (zero sample hardcoding)."""
+    mat = ir.get("materials", {}) or {}
+    rebar_list = mat.get("rebar", [])
+    conc_list = mat.get("concrete", [])
+    masonry_list = mat.get("masonry", [])
+    missing_notes = bool(mat.get("missing_general_notes", False)) or (
+        not rebar_list and not conc_list and not masonry_list
+    )
+
+    if missing_notes:
+        return [
+            "【原设计总说明缺失.材料待核实声明】",
+            "1. 本图按现行 22G101 平法格式转绘，现有图面几何与配筋严格忠实于原图。",
+            "2. 来图缺失结构设计总说明，原设计砼/钢筋/砌体牌号待补齐总说明或现场检测核实。",
+            "3. 未经核实前，严禁擅自按现行高强度牌号代入结构承载力复核！",
+        ]
+
+    lines = [
+        "【原设计材料保真声明（严禁篡改）】",
+        "1. 本图按现行 22G101 平法格式重绘，工程实质严格忠实于原设计。",
+    ]
+    if rebar_list:
+        rb_parts = []
+        for rb in rebar_list[:4]:
+            code = rb.get("tssd_code") or REBAR_TSSD_MAP.get(rb.get("original_grade", ""), "%%130")
+            grade = rb.get("original_grade", "UNKNOWN")
+            fy = f", fy={rb['fy_mpa']}MPa" if rb.get("fy_mpa") else ""
+            rb_parts.append(f"{code}={grade}{fy}")
+        lines.append("2. 原图钢筋牌号：" + "；".join(rb_parts) + "。")
+    else:
+        lines.append("2. 原图钢筋牌号未见总说明完整定义，请按原图与现场实测核实。")
+
+    other_parts = []
+    if conc_list:
+        c_grades = sorted({str(c.get("original_grade", "")) for c in conc_list if c.get("original_grade")})
+        if c_grades:
+            other_parts.append("混凝土 " + "/".join(c_grades))
+    if masonry_list:
+        m_items = sorted({f"{m.get('brick', '')}/{m.get('mortar', '')}".strip("/") for m in masonry_list})
+        if m_items:
+            other_parts.append("砌体 " + "/".join(m_items))
+    if other_parts:
+        lines.append("3. 原设计材料标号保留：" + "，".join(other_parts) + "。")
+    lines.append("4. 严禁将历史旧牌号（如 HPB235/HRB335/200#/300#）误按现行新牌号复核承载力！")
+    return lines
+
+
 def draw_frame_and_notes(
     msp,
     ir: dict,
@@ -2268,14 +2316,7 @@ def draw_frame_and_notes(
 
     cur_y = frame_y1 - 2200.0
     box_x0, box_x1 = panel_x0 + 900, frame_x1 - 1600
-    disc_lines = ir.get("project_meta", {}).get("rebar_disclaimer_lines") or [
-        "【原设计材料保真声明（严禁篡改）】",
-        "1. 本图按现行 22G101 平法格式重绘，工程实质严格忠实于原设计。",
-        "2. 钢筋符号：%%130 = 原设计 HPB235(I级钢, fy=210MPa)；",
-        "   %%131 = 原设计 HRB335(II级钢, fy=300MPa)。",
-        "3. 混凝土 C25、砖 MU10、砂浆 M10 均保留原设计标号。",
-        "4. 严禁将 %%130/%%131 误作 HPB300/HRB400 代入承载力复核！",
-    ]
+    disc_lines = ir.get("project_meta", {}).get("rebar_disclaimer_lines") or _build_default_disclaimer_lines(ir)
     box_h = len(disc_lines) * 620 + 1200
     msp.add_lwpolyline([(box_x0, cur_y - box_h), (box_x1, cur_y - box_h), (box_x1, cur_y), (box_x0, cur_y)], close=True, dxfattribs={"layer": "CHECK_REVIEW"})
     for i, dl in enumerate(disc_lines):
@@ -2345,10 +2386,12 @@ def draw_frame_and_notes(
 
     tb_y0, tb_y1 = frame_y0 + 800, frame_y0 + 8200
     msp.add_lwpolyline([(panel_x0, tb_y0), (frame_x1 - 800, tb_y0), (frame_x1 - 800, tb_y1), (panel_x0, tb_y1)], close=True, dxfattribs={"layer": "PUB_TBOX"})
-    meta = ir["project_meta"]
+    meta = ir.get("project_meta", {})
+    orig_meta_str = " / ".join(x for x in (meta.get("design_date", ""), meta.get("project_code", "")) if x)
+    inst_str = meta.get("design_institute", "") or "未注明"
     tb_lines = [
-        f"工程名称：{meta.get('project_name', '')}",
-        f"原设计院：{meta.get('design_institute', '')}（{meta.get('design_date', '')} · {meta.get('project_code', '')}）",
+        f"工程名称：{meta.get('project_name', '未命名工程')}",
+        f"原设计院：{inst_str}" + (f"（{orig_meta_str}）" if orig_meta_str else ""),
         f"图    名：{sheet_title}（22G101 规范转绘）",
         f"图    号：{sheet_no}  比例：1:{int(scale)}",
     ]
@@ -2453,7 +2496,7 @@ def render_floor_sheet(doc: ezdxf.document.Drawing, ir: dict, floor: dict, mode:
         notes = floor.get("beam_sheet_notes", [])
         title = f"{floor['name']}梁平法施工图"
         sheet_no = floor.get("beam_sheet_no", f"结施-{floor['floor_id']}-梁")
-        include_tables = floor.get("include_default_kz_table", True)
+        include_tables = floor.get("include_default_kz_table", False)
         custom_tables = floor.get("beam_custom_tables")
 
     draw_review_and_diff_overlays(msp, ir, floor["floor_id"], x_map, y_map, ox, oy, scale=scale)
@@ -2519,18 +2562,25 @@ def main() -> None:
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    def _floor_sheet_modes(fl: dict) -> list[str]:
+        explicit = fl.get("sheet_modes")
+        if explicit:
+            return [str(m) for m in explicit]
+        return ["foundation"] if fl.get("floor_type") == "foundation" else ["slab", "beam"]
+
     doc = create_base_doc(scale=args.scale)
     cur_y = 0.0
     for fl in ir.get("floors", []):
         min_y_fl = min(float(a["coord_mm"]) for a in fl["grid"]["y_axes"])
         oy_fl = cur_y - min_y_fl
-        if fl.get("floor_type") == "foundation":
-            fw, fh = render_floor_sheet(doc, ir, fl, "foundation", ox=0.0, oy=oy_fl, scale=args.scale)
-            cur_y -= (fh + 15000.0)
-        else:
-            fw_slab, fh_slab = render_floor_sheet(doc, ir, fl, "slab", ox=0.0, oy=oy_fl, scale=args.scale)
-            fw_beam, fh_beam = render_floor_sheet(doc, ir, fl, "beam", ox=fw_slab + 15000.0, oy=oy_fl, scale=args.scale)
-            cur_y -= (max(fh_slab, fh_beam) + 15000.0)
+        modes = _floor_sheet_modes(fl)
+        cur_x = 0.0
+        row_max_h = 0.0
+        for mode in modes:
+            fw, fh = render_floor_sheet(doc, ir, fl, mode, ox=cur_x, oy=oy_fl, scale=args.scale)
+            cur_x += fw + 15000.0
+            row_max_h = max(row_max_h, fh)
+        cur_y -= (row_max_h + 15000.0)
     doc.saveas(str(out_path))
     print(f"[dxf-combined] -> {out_path}")
 
@@ -2539,8 +2589,7 @@ def main() -> None:
         split_dir = out_path.parent / "sheets"
         split_dir.mkdir(parents=True, exist_ok=True)
         for fl in ir.get("floors", []):
-            modes = ("foundation",) if fl.get("floor_type") == "foundation" else ("slab", "beam")
-            for mode in modes:
+            for mode in _floor_sheet_modes(fl):
                 sdoc = create_base_doc(scale=args.scale)
                 render_floor_sheet(sdoc, ir, fl, mode, ox=0.0, oy=0.0, scale=args.scale)
                 sp = split_dir / f"{out_path.stem}_{fl['floor_id']}_{mode}.dxf"

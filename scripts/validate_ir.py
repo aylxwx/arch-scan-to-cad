@@ -18,11 +18,11 @@ import json
 import sys
 from pathlib import Path
 
-VALID_REBAR_GRADES = {"HPB235", "HRB335", "HPB300", "HRB400", "HRB400E", "HRB500", "CRB_OLD"}
+VALID_REBAR_GRADES = {"HPB235", "HRB335", "HPB300", "HRB400", "HRB400E", "HRB500", "CRB_OLD", "UNKNOWN"}
 DEPRECATED_REBAR_GRADES = {"HPB235", "HRB335", "CRB_OLD"}
 
 
-def validate_ir(ir: dict) -> dict:
+def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
     errors: list[dict] = []
     warnings: list[dict] = []
     info: list[dict] = []
@@ -32,19 +32,46 @@ def validate_ir(ir: dict) -> dict:
 
     # 1. Project meta & materials faithfulness
     meta = ir.get("project_meta", {})
+    materials = ir.get("materials", {})
+    input_mode = str(meta.get("input_mode", "full")).lower()
+    is_partial = (
+        partial_mode
+        or input_mode in {"partial", "struct_partial", "arch_only"}
+        or bool(materials.get("missing_general_notes", False))
+    )
+
     if not meta.get("project_name"):
         add(errors, "META_NO_NAME", "project_meta", "缺少工程名称 project_name")
     if not meta.get("design_date"):
         add(warnings, "META_NO_DATE", "project_meta", "缺少原设计日期 design_date，规范年代判定可能不精确")
 
-    materials = ir.get("materials", {})
     rebar_list = materials.get("rebar", [])
     if not rebar_list:
-        add(errors, "MAT_NO_REBAR", "materials", "缺少原设计钢筋牌号定义")
+        if is_partial:
+            add(
+                warnings,
+                "MAT_NO_REBAR_PARTIAL",
+                "materials",
+                "残缺/缺总说明模式：未定义原设计钢筋牌号，已降级告警放行；出图须附材料待核实声明",
+            )
+        else:
+            add(
+                errors,
+                "MAT_NO_REBAR",
+                "materials",
+                "缺少原设计钢筋牌号定义（若属缺总说明残缺图，请设置 input_mode='partial' 或传 --partial）",
+            )
     for rb in rebar_list:
         g = rb.get("original_grade")
         if g not in VALID_REBAR_GRADES:
             add(errors, "MAT_UNKNOWN_REBAR", "materials", f"未识别的钢筋牌号: {g}")
+        elif g == "UNKNOWN":
+            add(
+                warnings,
+                "MAT_REBAR_UNVERIFIED",
+                "materials",
+                f"钢筋牌号暂记为 UNKNOWN（符号 {rb.get('symbol_in_orig', '?')}），请核实总说明或现场取样",
+            )
         elif g in DEPRECATED_REBAR_GRADES:
             add(
                 info,
@@ -138,15 +165,6 @@ def validate_ir(ir: dict) -> dict:
                 if str(sg.get("x")) not in x_map or str(sg.get("y")) not in y_map or str(eg.get("x")) not in x_map or str(eg.get("y")) not in y_map:
                     add(errors, "BEAM_BAD_GRID", f"{fid}/{bid}", f"斜梁/自由端点梁轴号无效: {sg} -> {eg}")
             else:
-                if bm.get("start_grid") and bm.get("end_grid"):
-                    sg, eg = bm["start_grid"], bm["end_grid"]
-                    if str(sg.get("x")) in x_map and str(sg.get("y")) in y_map and str(eg.get("x")) in x_map and str(eg.get("y")) in y_map:
-                        p0 = (x_map[str(sg["x"])] + float(sg.get("dx_mm", 0)), y_map[str(sg["y"])] + float(sg.get("dy_mm", 0)))
-                        p1 = (x_map[str(eg["x"])] + float(eg.get("dx_mm", 0)), y_map[str(eg["y"])] + float(eg.get("dy_mm", 0)))
-                        sp = _strip(p0, p1, float(bm.get("centralized", {}).get("b_mm", 240)) + 120)
-                        if sp:
-                            sup_polys.append(sp)
-                    continue
                 al = bm.get("axis_line", {})
                 orient = al.get("type")
                 if orient == "horizontal":
@@ -429,10 +447,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Validate arch-scan-to-cad structural IR JSON")
     parser.add_argument("ir_json", help="Path to IR JSON file")
     parser.add_argument("--out", help="Optional validation report JSON output path")
+    parser.add_argument("--partial", action="store_true", help="Allow partial/missing-general-notes IR (downgrade missing rebar grade to warning)")
     args = parser.parse_args()
 
     ir_data = json.loads(Path(args.ir_json).read_text(encoding="utf-8"))
-    report = validate_ir(ir_data)
+    report = validate_ir(ir_data, partial_mode=args.partial)
 
     out_text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out:

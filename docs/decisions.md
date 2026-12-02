@@ -167,6 +167,24 @@
 
 ---
 
+## ADR-013：通用型中文 Skill 渐进式架构重构与多场景防阻断脚本加固
+- **日期**：2026-12-02
+- **状态**：已采用
+- **背景**：
+  1. 早期 Skill（`SKILL.md` 14.7 KB + 单体 `autocad-tssd-pitfalls.md` 25.8 KB）在 4 个历史案例迭代过程中累积了大量特定样例细节（如具体楼层、轴号、桩数、医院走廊尺寸及内部 `ADR` 编号），且默认假设输入为“完整建施+结施 PDF 套装”，耦合了单一 Agent 习惯与 Windows 路径；
+  2. 真实工程中经常遇到“仅有结构图”“缺少总说明/目录”“单页/局部残缺图纸或手机散拍”以及多模型/多 Agent（Antigravity、Claude Code、Codex、Cursor、Gemini CLI 等）协同场景，同时需要易阅读维护的中文文档；
+  3. 只读排查还发现 `render_dxf.py` 存在 `include_default_kz_table` 默认 `True` 与硬编码旧样例材料声明、`render_report.py` 在缺 `seismic`/`materials` 时 `KeyError` 崩溃、`validate_ir.py` 在缺总说明时因 `MAT_NO_REBAR` 硬报错阻断等隐患。
+- **决策**：
+  1. **混合兼容 + 渐进式披露中文架构**：将 `.agents/skills/arch-scan-to-cad/SKILL.md` 精简为 **~90 行中文主入口**（保留中英双语 YAML `description` 触发头、4 条工程红线、Step 0 四模式路由、通用四阶段流程与按需加载索引），将原 12 节单体 pitfalls 彻底去除样例痕迹并重构为 4 份自包含中文主题参考文档（`references/input-and-image-prep.md`、`structural-reading-audit.md`、`cad-tssd-22g101.md`、`ir-schema-and-tools.md`）；仓库内自动调用 `scripts/`，脱离仓库单独安装到其他 Agent 时平滑降级；
+  2. **四模式智能分流（Mode A / B / C / D）**：支持完整建+结、仅结构图（自动跳过建结比对，聚焦图内矛盾审计）、残缺/单页/缺总说明轻量通道（1~2 次确认，缺项显性标 `[待补]` 不阻断）以及纯识图审计/建筑底图模式；
+  3. **配套脚本向后兼容防阻断加固**：
+     - `scripts/validate_ir.py` 支持 `input_mode="partial"` / `materials.missing_general_notes` / `--partial` 降级告警放行，支持 `"UNKNOWN"` 钢筋牌号占位，并清理历史死代码；
+     - `scripts/render_report.py` 全面消除 `seismic`/`materials` 缺省 `KeyError`，根据 `has_arch_drawings` / `input_mode` 自动切换「建结差异比对」与「结构图内矛盾审计」视图及裁决单选项；
+     - `scripts/render_dxf.py` 将 `include_default_kz_table` 默认改为 `False`，改用基于 `ir["materials"]` 动态生成的材料保真声明（缺总说明时自动生成待核实声明），并新增楼层 `sheet_modes` 支持单页按需出图。
+- **影响**：Skill 彻底脱离特定案例过拟合，显著降低上下文开销并提升多模型遵循度与人工可读性；完整模式零回归，仅结构图与缺总说明残缺单页均通过端到端自动化验证。
+
+---
+
 <!-- 后续新增决策请复制以下模板：
 ## ADR-00X：<决策标题>
 - **日期**：YYYY-MM-DD

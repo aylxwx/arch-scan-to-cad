@@ -2,11 +2,11 @@
 """
 P1.5 Self-contained HTML + Markdown Engineering Audit Report Generator.
 
-Generates:
-1. Original design summary & material faithfulness table
+Supports full Arch+Struct bundles, Struct-only sets, and partial/missing-notes IRs:
+1. Original design summary & material faithfulness table (graceful fallback when notes missing)
 2. Historical vs current mandatory code comparison (A/B/C retrofit class aware)
-3. Arch-vs-Struct conflict audit with embedded side-by-side Base64 original crops
-   and interactive designer decision checkboxes ("以建为准 / 以结为准 / 现场实测核实")
+3. Arch-vs-Struct OR Struct-Internal conflict audit with embedded side-by-side Base64 crops
+   and interactive designer decision radio buttons
 4. Low-confidence review items & missing-sheet audit summary
 """
 
@@ -41,65 +41,168 @@ def risk_badge(risk: str) -> tuple[str, str]:
     return ("中风险", "#d97706")
 
 
+def _detect_has_arch(meta: dict) -> bool:
+    if "has_arch_drawings" in meta:
+        return bool(meta["has_arch_drawings"])
+    mode = str(meta.get("input_mode", "full")).lower()
+    return mode not in {"struct_only", "partial", "struct_partial"}
+
+
+def _format_scale_summary(meta: dict) -> str:
+    parts = []
+    if meta.get("stories_above_ground") is not None:
+        parts.append(f"{meta['stories_above_ground']} 层")
+    if meta.get("building_area_m2") is not None:
+        parts.append(f"建筑面积 {meta['building_area_m2']} m²")
+    if meta.get("building_height_m") is not None:
+        parts.append(f"总高度 {meta['building_height_m']} m")
+    return "，".join(parts) if parts else "未注明（缺总说明/残缺图纸，待补）"
+
+
+def _format_seismic_summary(meta: dict) -> str:
+    s = meta.get("seismic") or {}
+    if not s:
+        return "未见总说明抗震参数（残缺图纸，待核实补充）"
+    parts = []
+    if s.get("intensity") is not None:
+        pga = f"{s['pga_g']}g" if s.get("pga_g") is not None else ""
+        grp = f"第{s['seismic_group']}组" if s.get("seismic_group") else ""
+        extra = "，".join(x for x in (pga, grp) if x)
+        parts.append(f"基本设防烈度 {s['intensity']} 度" + (f"（{extra}）" if extra else ""))
+    if s.get("importance_class_cn"):
+        meas = f"（按 {s['seismic_measures_intensity']} 度采取抗震措施）" if s.get("seismic_measures_intensity") is not None else ""
+        parts.append(f"设防类别 {s['importance_class_cn']}{meas}")
+    if s.get("site_class"):
+        parts.append(f"{s['site_class']} 类场地")
+    if s.get("frame_seismic_grade"):
+        parts.append(f"框架抗震等级 {s['frame_seismic_grade']} 级")
+    return "，".join(parts) if parts else "未见完整抗震参数（待补）"
+
+
 def render_markdown(ir: dict) -> str:
-    meta = ir["project_meta"]
-    mat = ir["materials"]
-    lines = [
-        f"# {meta['project_name']} — 原设计梳理、规范演进与建结差异比对报告",
-        "",
-        f"> **鉴定对标分类**：{meta.get('proposed_retrofit_class', 'C')} 类建筑（{meta.get('retrofit_basis_note', '按现行全文强制性通用规范严格对标')}）",
-        f"> **原设计信息**：{meta.get('design_institute', '')} · {meta.get('design_date', '')} · 工程号 `{meta.get('project_code', '')}`",
-        "",
-        "## 一、原设计结构概况与材料保真汇总",
-        f"- **建筑规模**：{meta.get('stories_above_ground')} 层，建筑面积 `{meta.get('building_area_m2')} m²`，总高度 `{meta.get('building_height_m')} m`",
-        f"- **结构体系**：{meta.get('structural_system_cn', meta.get('structural_system'))}",
-        f"- **抗震参数**：基本设防烈度 `{meta['seismic']['intensity']} 度 ({meta['seismic']['pga_g']}g, 第{meta['seismic']['seismic_group']}组)`，设防类别 `{meta['seismic']['importance_class_cn']}`（按 `{meta['seismic']['seismic_measures_intensity']} 度` 采取抗震措施），`{meta['seismic']['site_class']}` 类场地，框架抗震等级 `{meta['seismic']['frame_seismic_grade']} 级`",
-        "",
-        "### 原设计材料（严禁擅自按新牌号升级）",
-        "| 类别 | 部位 | 原设计标注 | 现行等效/警示说明 |",
-        "| :--- | :--- | :--- | :--- |",
-    ]
-    for c in mat.get("concrete", []):
-        lines.append(f"| 混凝土 | {c['scope']} | `{c['original_grade']}` | 等效 `{c['equiv_current']}` {c.get('notes','')} |")
-    for r in mat.get("rebar", []):
-        lines.append(f"| 钢筋 | 符号 `{r['symbol_in_orig']}` (`{r['tssd_code']}`) | **`{r['original_grade']}`** ($f_y={r['fy_mpa']}$ MPa) | {'已废止/淘汰，严禁误按新牌号复核' if r.get('deprecated') else '现行可用'} |")
-    for m in mat.get("masonry", []):
-        lines.append(f"| 砌体 | {m['scope']} | `{m['brick']}` + `{m['mortar']}` ({m['thickness_mm']}mm) | 保留原设计，加固前须现场检测实测强度 |")
+    meta = ir.get("project_meta", {})
+    mat = ir.get("materials", {})
+    has_arch = _detect_has_arch(meta)
+    proj_name = meta.get("project_name", "未命名工程")
+    report_title = (
+        f"{proj_name} — 原设计梳理、规范演进与建结差异比对报告"
+        if has_arch
+        else f"{proj_name} — 原设计梳理、规范演进与结构图内矛盾审计报告"
+    )
+    diff_sec_title = (
+        "## 三、全楼建筑 vs 结构及图面自身矛盾比对清单"
+        if has_arch
+        else "## 三、结构图内自相矛盾与疑点核查清单"
+    )
+    lbl_a, lbl_b = ("建筑图表现", "结构图表现") if has_arch else ("图面依据 A", "图面依据 B")
+    decision_md = (
+        "`[ ] 以建为准`  `[ ] 以结为准`  `[ ] 现场实测核实`"
+        if has_arch
+        else "`[ ] 按平面为准`  `[ ] 按详图/表为准`  `[ ] 现场实测核实`"
+    )
 
     rcls = meta.get("proposed_retrofit_class", "C")
-    cls_desc = meta.get("retrofit_class_short", f"{rcls}类 / {'40年 · GB 50023 B类鉴定' if rcls == 'B' else ('30年 · GB 50023 A类鉴定' if rcls == 'A' else '50年 · 现行全文强制通用规范')}")
-    orig_yr = meta.get("design_code_era", meta.get("design_date", "原设计"))
-    lines += [
-        "",
-        f"## 二、新旧规范演进对比（按 {cls_desc}）",
-        f"| 核查项 | 原设计取值（{orig_yr}） | 现行鉴定与规范要求（{cls_desc}） | 风险等级 | 加固改造重点提示 |",
-        "| :--- | :--- | :--- | :---: | :--- |",
+    cls_desc = meta.get(
+        "retrofit_class_short",
+        f"{rcls}类 / {'40年 · GB 50023 B类鉴定' if rcls == 'B' else ('30年 · GB 50023 A类鉴定' if rcls == 'A' else '50年 · 现行全文强制通用规范')}",
+    )
+    orig_yr = meta.get("design_code_era") or meta.get("design_date") or "原设计/待核实"
+    meta_info_parts = [
+        x
+        for x in (
+            meta.get("design_institute"),
+            meta.get("design_date"),
+            f"工程号 `{meta['project_code']}`" if meta.get("project_code") else "",
+        )
+        if x
     ]
-    for item in ir.get("code_comparisons", []):
-        lbl, _ = risk_badge(item.get("risk", "medium"))
-        lines.append(f"| **{item['topic']}** | {item['original']} | {item['current']} | {lbl} | {item['advice']} |")
 
-    lines += [
+    lines = [
+        f"# {report_title}",
         "",
-        "## 三、全楼建筑 vs 结构及图面自身矛盾比对清单",
+        f"> **鉴定对标分类**：{rcls} 类建筑（{meta.get('retrofit_basis_note', cls_desc)}）",
+        f"> **原设计信息**：{' · '.join(meta_info_parts) if meta_info_parts else '未见完整图签/总说明（残缺图纸）'}",
+        "",
+        "## 一、原设计结构概况与材料保真汇总",
+        f"- **建筑规模**：{_format_scale_summary(meta)}",
+        f"- **结构体系**：{meta.get('structural_system_cn') or meta.get('structural_system') or '未注明（待核实）'}",
+        f"- **抗震参数**：{_format_seismic_summary(meta)}",
+        "",
+        "### 原设计材料（严禁擅自按新牌号升级）",
+        "| 类别 | 部位 / 符号 | 原设计标注 | 现行等效/警示说明 |",
+        "| :--- | :--- | :--- | :--- |",
     ]
-    for d in ir.get("arch_struct_diffs", []):
-        lbl, _ = risk_badge(d.get("risk", "medium"))
+
+    mat_row_count = 0
+    for c in mat.get("concrete", []):
+        mat_row_count += 1
+        lines.append(
+            f"| 混凝土 | {c.get('scope', '未注明')} | `{c.get('original_grade', '?')}` | 等效 `{c.get('equiv_current', '待核实')}` {c.get('notes', '')} |"
+        )
+    for r in mat.get("rebar", []):
+        mat_row_count += 1
+        fy_txt = f" ($f_y={r['fy_mpa']}$ MPa)" if r.get("fy_mpa") else ""
+        warn_txt = (
+            "未见总说明，待核实原牌号"
+            if r.get("original_grade") == "UNKNOWN"
+            else ("已废止/淘汰，严禁误按新牌号复核" if r.get("deprecated") else "现行可用")
+        )
+        lines.append(
+            f"| 钢筋 | 符号 `{r.get('symbol_in_orig', '?')}` (`{r.get('tssd_code', '')}`) | **`{r.get('original_grade', 'UNKNOWN')}`**{fy_txt} | {warn_txt} |"
+        )
+    for m in mat.get("masonry", []):
+        mat_row_count += 1
+        th_txt = f" ({m['thickness_mm']}mm)" if m.get("thickness_mm") else ""
+        lines.append(
+            f"| 砌体 | {m.get('scope', '承重墙')} | `{m.get('brick', '?')}` + `{m.get('mortar', '?')}`{th_txt} | 保留原设计，加固前须现场检测实测强度 |"
+        )
+    if mat_row_count == 0:
+        lines.append("| 待补 | 原设计总说明缺失 | `[缺总说明·待补]` | 请补充原总说明或通过现场检测推定材料强度 |")
+
+    lines += ["", f"## 二、新旧规范演进对比（按 {cls_desc}）"]
+    code_items = ir.get("code_comparisons", [])
+    if code_items:
         lines += [
-            f"### [{d['code']}] {d['summary']}（{lbl} · {d['location_grid']}）",
-            f"- **差异类别**：{d['category']}",
-            f"- **建筑图表现**：{d.get('arch_detail', '')}",
-            f"- **结构图表现**：{d.get('struct_detail', '')}",
-            f"- **工程建议**：{d.get('recommendation', '')}",
-            "- **设计师裁决**：`[ ] 以建为准`  `[ ] 以结为准`  `[ ] 现场实测核实`",
-            "",
+            f"| 核查项 | 原设计取值（{orig_yr}） | 现行鉴定与规范要求（{cls_desc}） | 风险等级 | 加固改造重点提示 |",
+            "| :--- | :--- | :--- | :---: | :--- |",
         ]
+        for item in code_items:
+            lbl, _ = risk_badge(item.get("risk", "medium"))
+            lines.append(
+                f"| **{item.get('topic', '')}** | {item.get('original', '')} | {item.get('current', '')} | {lbl} | {item.get('advice', '')} |"
+            )
+    else:
+        lines.append("- 本次交付未录入规范演进对比项（如属缺总说明残缺图或纯现状转绘模式，待补齐设计年代与参数后可追加）。")
 
-    lines += [
-        "## 四、图面存疑与校核层（`CHECK_REVIEW`）清单",
-    ]
-    for r in ir.get("review_items", []):
-        lines.append(f"- **[{r['code']}]** ({r.get('location_grid', '')}) {r['issue']} — 处理状态：{r.get('resolved_value') or '待核实（已入 CHECK_REVIEW 云线层）'}")
+    lines += ["", diff_sec_title]
+    diffs = ir.get("arch_struct_diffs", [])
+    if diffs:
+        for d in diffs:
+            lbl, _ = risk_badge(d.get("risk", "medium"))
+            det_a = d.get("arch_detail") or d.get("evidence_a") or ""
+            det_b = d.get("struct_detail") or d.get("evidence_b") or ""
+            lines += [
+                f"### [{d.get('code', 'DIFF')}] {d.get('summary', '')}（{lbl} · {d.get('location_grid', '全局')}）",
+                f"- **差异类别**：{d.get('category', '图面核查')}",
+                f"- **{lbl_a}**：{det_a}",
+                f"- **{lbl_b}**：{det_b}",
+                f"- **工程建议**：{d.get('recommendation', '')}",
+                f"- **设计师裁决**：{decision_md}",
+                "",
+            ]
+    else:
+        lines.append("- 现有图纸范围内暂未检出明显图面矛盾项（未提供建筑图时已自动跳过建结比对）。")
+        lines.append("")
+
+    lines += ["## 四、图面存疑与校核层（`CHECK_REVIEW`）清单"]
+    reviews = ir.get("review_items", [])
+    if reviews:
+        for r in reviews:
+            lines.append(
+                f"- **[{r.get('code', 'REV')}]** ({r.get('location_grid', '全局')}) {r.get('issue', '')} — 处理状态：{r.get('resolved_value') or '待核实（已入 CHECK_REVIEW 云线层）'}"
+            )
+    else:
+        lines.append("- 当前无未决存疑项。")
 
     if ir.get("missing_sheet_refs"):
         lines += [
@@ -110,32 +213,69 @@ def render_markdown(ir: dict) -> str:
         ]
         for mref in ir["missing_sheet_refs"]:
             lines.append(
-                f"| **`{mref.get('expected_sheet','')}`** | {mref.get('found_on','')} | `{mref.get('ref_label','')}` | {mref.get('impact','')} |"
+                f"| **`{mref.get('expected_sheet', '')}`** | {mref.get('found_on', '')} | `{mref.get('ref_label', '')}` | {mref.get('impact', '')} |"
             )
     return "\n".join(lines) + "\n"
 
 
 def render_html(ir: dict, base_dir: Path) -> str:
-    meta = ir["project_meta"]
-    mat = ir["materials"]
+    meta = ir.get("project_meta", {})
+    mat = ir.get("materials", {})
     esc = html.escape
+    has_arch = _detect_has_arch(meta)
+    proj_name = meta.get("project_name", "未命名工程")
+    report_title = (
+        f"{proj_name} — 原设计梳理、规范演进与建结差异比对报告"
+        if has_arch
+        else f"{proj_name} — 原设计梳理、规范演进与结构图内矛盾审计报告"
+    )
+    diff_sec_title = (
+        "三、全楼建筑 vs 结构及图面自身矛盾清单（含并排原图证据截图）"
+        if has_arch
+        else "三、结构图内自相矛盾与疑点核查清单（无建筑图 · 自动跳过建结比对）"
+    )
+    lbl_a, lbl_b = ("建筑图", "结构图") if has_arch else ("图面依据 A", "图面依据 B")
 
     mat_rows = []
     for c in mat.get("concrete", []):
-        mat_rows.append(f"<tr><td>混凝土</td><td>{esc(c['scope'])}</td><td><code>{esc(c['original_grade'])}</code></td><td>等效 <code>{esc(c['equiv_current'])}</code> {esc(c.get('notes',''))}</td></tr>")
+        mat_rows.append(
+            f"<tr><td>混凝土</td><td>{esc(str(c.get('scope', '未注明')))}</td>"
+            f"<td><code>{esc(str(c.get('original_grade', '?')))}</code></td>"
+            f"<td>等效 <code>{esc(str(c.get('equiv_current', '待核实')))}</code> {esc(str(c.get('notes', '')))}</td></tr>"
+        )
     for r in mat.get("rebar", []):
-        warn = '<span class="pill pill-red">已废止/淘汰 · 严禁误作新牌号</span>' if r.get("deprecated") else '<span class="pill pill-blue">现行可用</span>'
-        mat_rows.append(f"<tr><td>钢筋</td><td>原图 {esc(r['symbol_in_orig'])} / TSSD <code>{esc(r['tssd_code'])}</code></td><td><strong>{esc(r['original_grade'])}</strong> (fy={r['fy_mpa']} MPa)</td><td>{warn}</td></tr>")
+        if r.get("original_grade") == "UNKNOWN":
+            warn = '<span class="pill" style="background:#d97706">缺总说明 · 待核实原牌号</span>'
+        elif r.get("deprecated"):
+            warn = '<span class="pill pill-red">已废止/淘汰 · 严禁误作新牌号</span>'
+        else:
+            warn = '<span class="pill pill-blue">现行可用</span>'
+        fy_part = f" (fy={esc(str(r['fy_mpa']))} MPa)" if r.get("fy_mpa") else ""
+        mat_rows.append(
+            f"<tr><td>钢筋</td><td>原图 {esc(str(r.get('symbol_in_orig', '?')))} / TSSD <code>{esc(str(r.get('tssd_code', '')))}</code></td>"
+            f"<td><strong>{esc(str(r.get('original_grade', 'UNKNOWN')))}</strong>{fy_part}</td><td>{warn}</td></tr>"
+        )
     for m in mat.get("masonry", []):
-        mat_rows.append(f"<tr><td>砌体</td><td>{esc(m['scope'])}</td><td>{esc(m['brick'])} / {esc(m['mortar'])} ({m['thickness_mm']}mm)</td><td>加固复核以现场实测推定强度为准</td></tr>")
+        th_part = f" ({esc(str(m['thickness_mm']))}mm)" if m.get("thickness_mm") else ""
+        mat_rows.append(
+            f"<tr><td>砌体</td><td>{esc(str(m.get('scope', '承重墙')))}</td>"
+            f"<td>{esc(str(m.get('brick', '?')))} / {esc(str(m.get('mortar', '?')))} {th_part}</td>"
+            f"<td>加固复核以现场实测推定强度为准</td></tr>"
+        )
+    if not mat_rows:
+        mat_rows.append(
+            '<tr><td>待补</td><td>原设计总说明缺失</td><td><code>[缺总说明·待补]</code></td>'
+            '<td><span class="pill" style="background:#d97706">请补齐总说明或现场实测推定强度</span></td></tr>'
+        )
 
+    code_items = ir.get("code_comparisons", [])
     code_rows = []
-    for item in ir.get("code_comparisons", []):
+    for item in code_items:
         lbl, col = risk_badge(item.get("risk", "medium"))
         code_rows.append(
-            f"<tr><td><strong>{esc(item['topic'])}</strong></td><td>{esc(item['original'])}</td>"
-            f"<td>{esc(item['current'])}</td><td><span class='pill' style='background:{col}'>{lbl}</span></td>"
-            f"<td>{esc(item['advice'])}</td></tr>"
+            f"<tr><td><strong>{esc(str(item.get('topic', '')))}</strong></td><td>{esc(str(item.get('original', '')))}</td>"
+            f"<td>{esc(str(item.get('current', '')))}</td><td><span class='pill' style='background:{col}'>{lbl}</span></td>"
+            f"<td>{esc(str(item.get('advice', '')))}</td></tr>"
         )
 
     diff_cards = []
@@ -147,51 +287,65 @@ def render_html(ir: dict, base_dir: Path) -> str:
         if a_uri or s_uri:
             imgs_html = "<div class='img-pair'>"
             if a_uri:
-                a_cap = esc(d.get("arch_caption", "比对原图 A（建筑/原图左侧）"))
-                imgs_html += f"<figure><figcaption>{a_cap}</figcaption><img src='{a_uri}' alt='arch'/></figure>"
+                a_cap = esc(d.get("arch_caption", "比对原图 A"))
+                imgs_html += f"<figure><figcaption>{a_cap}</figcaption><img src='{a_uri}' alt='evidence_a'/></figure>"
             if s_uri:
-                s_cap = esc(d.get("struct_caption", "比对原图 B（结构/原图右侧）"))
-                imgs_html += f"<figure><figcaption>{s_cap}</figcaption><img src='{s_uri}' alt='struct'/></figure>"
+                s_cap = esc(d.get("struct_caption", "比对原图 B"))
+                imgs_html += f"<figure><figcaption>{s_cap}</figcaption><img src='{s_uri}' alt='evidence_b'/></figure>"
             imgs_html += "</div>"
+        det_a = d.get("arch_detail") or d.get("evidence_a") or ""
+        det_b = d.get("struct_detail") or d.get("evidence_b") or ""
+        code_id = esc(str(d.get("code", "DIFF")))
+        radios_html = (
+            f'<label><input type="radio" name="{code_id}" value="arch"> 以建为准</label>'
+            f'<label><input type="radio" name="{code_id}" value="struct"> 以结为准</label>'
+            f'<label><input type="radio" name="{code_id}" value="field" checked> 现场实测核实</label>'
+            if has_arch
+            else f'<label><input type="radio" name="{code_id}" value="plan"> 按平面为准</label>'
+            f'<label><input type="radio" name="{code_id}" value="detail"> 按详图/表为准</label>'
+            f'<label><input type="radio" name="{code_id}" value="field" checked> 现场实测核实</label>'
+        )
         diff_cards.append(f"""
         <div class="diff-card" style="border-left: 5px solid {col};">
           <div class="diff-header">
             <span class="pill" style="background:{col}">{lbl}</span>
-            <strong>[{esc(d['code'])}] {esc(d['summary'])}</strong>
-            <span class="loc">定位：{esc(d['location_grid'])}</span>
+            <strong>[{code_id}] {esc(str(d.get('summary', '')))}</strong>
+            <span class="loc">定位：{esc(str(d.get('location_grid', '全局')))}</span>
           </div>
           <div class="diff-body">
-            <p><strong>建筑图：</strong>{esc(d.get('arch_detail',''))}</p>
-            <p><strong>结构图：</strong>{esc(d.get('struct_detail',''))}</p>
-            <p><strong>建议措施：</strong>{esc(d.get('recommendation',''))}</p>
+            <p><strong>{lbl_a}：</strong>{esc(str(det_a))}</p>
+            <p><strong>{lbl_b}：</strong>{esc(str(det_b))}</p>
+            <p><strong>建议措施：</strong>{esc(str(d.get('recommendation', '')))}</p>
             {imgs_html}
             <div class="decision-bar">
               <span>设计师裁决：</span>
-              <label><input type="radio" name="{esc(d['code'])}" value="arch"> 以建为准</label>
-              <label><input type="radio" name="{esc(d['code'])}" value="struct"> 以结为准</label>
-              <label><input type="radio" name="{esc(d['code'])}" value="field" checked> 现场实测核实</label>
+              {radios_html}
             </div>
           </div>
         </div>""")
 
+    rev_list = ir.get("review_items", [])
     rev_items = "".join(
-        f"<li><strong>[{esc(r['code'])}]</strong> ({esc(r.get('location_grid',''))}) {esc(r['issue'])} — <em>{esc(r.get('resolved_value') or '已标入 CHECK_REVIEW 云线层')}</em></li>"
-        for r in ir.get("review_items", [])
+        f"<li><strong>[{esc(str(r.get('code', 'REV')))}]</strong> ({esc(str(r.get('location_grid', '全局')))}) "
+        f"{esc(str(r.get('issue', '')))} — <em>{esc(str(r.get('resolved_value') or '已标入 CHECK_REVIEW 云线层'))}</em></li>"
+        for r in rev_list
     )
+    if not rev_items:
+        rev_items = "<li>当前无未决存疑项。</li>"
 
     missing_sec_html = ""
     if ir.get("missing_sheet_refs"):
         m_rows = "".join(
-            f"<tr><td><strong><code>{esc(m.get('expected_sheet',''))}</code></strong></td>"
-            f"<td>{esc(m.get('found_on',''))}</td>"
-            f"<td><code>{esc(m.get('ref_label',''))}</code></td>"
-            f"<td>{esc(m.get('impact',''))}</td></tr>"
+            f"<tr><td><strong><code>{esc(str(m.get('expected_sheet', '')))}</code></strong></td>"
+            f"<td>{esc(str(m.get('found_on', '')))}</td>"
+            f"<td><code>{esc(str(m.get('ref_label', '')))}</code></td>"
+            f"<td>{esc(str(m.get('impact', '')))}</td></tr>"
             for m in ir["missing_sheet_refs"]
         )
         missing_sec_html = f"""
   <section>
     <h2>五、跨页缺图索引审计总表（零编造红线显性化）</h2>
-    <p style="color:#991b1b;font-size:13.5px;margin-top:0;">下列原图索引指向档案中缺失的图纸页：CAD 施工图严格遵守「零编造」原则，仅保留经实测闭合的几何定位并在图面显性标示 <code>[待补:缺结施XX]</code> 与 <code>CHECK_REVIEW</code> 红云线，严禁凭空假定配筋。</p>
+    <p style="color:#991b1b;font-size:13.5px;margin-top:0;">下列原图索引指向档案中缺失的图纸页：CAD 施工图严格遵守「零编造」原则，仅保留经实测闭合的几何定位并在图面显性标示 <code>[待补:缺XX]</code> 与 <code>CHECK_REVIEW</code> 红云线，严禁凭空假定配筋。</p>
     <table>
       <thead><tr><th style="width:16%">缺失图号</th><th style="width:18%">索引来源页</th><th style="width:24%">涉及构件 / 索引号</th><th>对转绘与加固复核的影响</th></tr></thead>
       <tbody>{m_rows}</tbody>
@@ -201,20 +355,47 @@ def render_html(ir: dict, base_dir: Path) -> str:
     has_legacy_conc = any(("#" in str(c.get("original_grade", "")) or "号" in str(c.get("original_grade", ""))) for c in mat.get("concrete", []))
     legacy_note_html = (
         '<div style="background:#fffbeb;border:1px solid #fcd34d;color:#92400e;padding:12px 16px;border-radius:8px;margin-top:12px;font-size:13.5px;">'
-        '<strong>【1989 年前旧标号换算硬警示】</strong>本工程采用 74 规范旧标号（如 <code>200号</code>/<code>300号</code> 砼、<code>75号</code> 砖、<code>50号/25号</code> 砂浆）：按现行换算关系 <code>200# ≈ C18</code>（严禁误作 C20）、<code>300# ≈ C28</code>（严禁误作 C30）；荷载与桩基旧单位 <code>75吨/根 ≈ 735kN</code>、<code>700kg/m² ≈ 6.86kN/m²</code>。'
+        '<strong>【1989 年前旧标号换算硬警示】</strong>本工程采用早期旧标号（如 <code>200#</code>/<code>300#</code> 砼、旧砖/砂浆标号）：按换算参考 <code>200# ≈ C18</code>（严禁误作 C20）、<code>300# ≈ C28</code>（严禁误作 C30）；旧荷载/承载力单位换算 <code>1t ≈ 9.8kN</code>、<code>100kg/m² ≈ 0.98kN/m²</code>。'
         '</div>'
         if has_legacy_conc
         else ""
     )
 
     rcls = meta.get("proposed_retrofit_class", "C")
-    cls_desc = meta.get("retrofit_class_short", f"{rcls} 类（{'40年 · GB 50023 B类抗震鉴定' if rcls == 'B' else ('30年 · GB 50023 A类抗震鉴定' if rcls == 'A' else '50年 · 现行全文强制通用规范')}）")
-    orig_yr = meta.get("design_code_era", meta.get("design_date", "原设计"))
+    cls_desc = meta.get(
+        "retrofit_class_short",
+        f"{rcls} 类（{'40年 · GB 50023 B类抗震鉴定' if rcls == 'B' else ('30年 · GB 50023 A类抗震鉴定' if rcls == 'A' else '50年 · 现行全文强制通用规范')}）",
+    )
+    orig_yr = meta.get("design_code_era") or meta.get("design_date") or "原设计/待核实"
+    meta_spans = []
+    if meta.get("design_institute"):
+        meta_spans.append(f"<span>原设计单位：{esc(str(meta['design_institute']))}</span>")
+    if meta.get("design_date"):
+        meta_spans.append(f"<span>原设计日期：{esc(str(meta['design_date']))}</span>")
+    if meta.get("project_code"):
+        meta_spans.append(f"<span>工程号：{esc(str(meta['project_code']))}</span>")
+    meta_spans.append(f"<span>规模：{esc(_format_scale_summary(meta))}</span>")
+    meta_spans.append(f"<span>对标鉴定基准：<strong>{esc(str(cls_desc))}</strong></span>")
+
+    code_body_html = (
+        f"""<table>
+      <thead><tr><th style="width:15%">核查项</th><th style="width:22%">原设计取值（{esc(str(orig_yr))}）</th><th style="width:25%">现行要求（{esc(str(cls_desc))}）</th><th style="width:9%">风险</th><th>加固改造重点建议</th></tr></thead>
+      <tbody>{"".join(code_rows)}</tbody>
+    </table>"""
+        if code_rows
+        else "<p style='color:#475569;font-size:14px;'>本次交付未录入规范演进对比项（缺总说明残缺图或纯现状转绘模式，补齐设计年代与总说明后可追加）。</p>"
+    )
+    diff_body_html = (
+        "".join(diff_cards)
+        if diff_cards
+        else "<p style='color:#475569;font-size:14px;'>现有图纸范围内暂未检出明显图面矛盾项（未提供建筑图时已自动跳过建结比对）。</p>"
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
-<title>{esc(meta['project_name'])} — 结构读图、规范演进与建结比对报告</title>
+<title>{esc(report_title)}</title>
 <style>
   :root {{ --bg:#f8fafc; --card:#ffffff; --ink:#0f172a; --muted:#475569; --border:#e2e8f0; --accent:#1e3a8a; }}
   body {{ font-family:"Microsoft YaHei","PingFang SC",sans-serif; background:var(--bg); color:var(--ink); margin:0; padding:28px; line-height:1.65; }}
@@ -248,23 +429,19 @@ def render_html(ir: dict, base_dir: Path) -> str:
 <body>
 <div class="container">
   <header>
-    <h1>{esc(meta['project_name'])} — 原设计梳理、规范演进与建结差异比对报告</h1>
+    <h1>{esc(report_title)}</h1>
     <div class="meta-strip">
-      <span>原设计单位：{esc(meta.get('design_institute',''))}</span>
-      <span>原设计日期：{esc(meta.get('design_date',''))}</span>
-      <span>工程号：{esc(meta.get('project_code',''))}</span>
-      <span>建筑面积：{meta.get('building_area_m2')} m² / {meta.get('stories_above_ground')} 层 / 高 {meta.get('building_height_m')} m</span>
-      <span>对标鉴定基准：<strong>{esc(cls_desc)}</strong></span>
+      {"".join(meta_spans)}
     </div>
   </header>
 
   <div class="banner">
-    <strong>【工程保真与安全警示】</strong>本报告及配套 CAD 图纸严格忠实于原设计材料与配筋：原图采用已废止/淘汰的历史牌号（如 <code>HPB235</code> / <code>HRB335</code> / <code>冷拔低碳钢丝</code> 等），严禁误按现行 <code>HPB300</code>/<code>HRB400</code> 复核承载力；结构加固计算必须结合现场检测推定强度。
+    <strong>【工程保真与安全警示】</strong>本报告及配套 CAD 图纸严格忠实于原设计材料与配筋：历史旧牌号（如 <code>HPB235</code> / <code>HRB335</code> / <code>200#</code> / <code>300#</code> 等）严禁误按现行等级直接复核承载力；缺失总说明或存疑项须结合现场检测推定强度核实。
   </div>
 
   <section>
     <h2>一、原设计概况与材料保真汇总</h2>
-    <p><strong>结构体系：</strong>{esc(meta.get('structural_system_cn',''))}；<strong>抗震设计：</strong>{meta['seismic']['intensity']} 度（{meta['seismic']['pga_g']}g，第 {meta['seismic']['seismic_group']} 组），{esc(meta['seismic']['importance_class_cn'])}，按 {meta['seismic']['seismic_measures_intensity']} 度采取抗震措施，{esc(meta['seismic']['site_class'])} 类场地，框架抗震等级 {meta['seismic']['frame_seismic_grade']} 级。</p>
+    <p><strong>结构体系：</strong>{esc(str(meta.get('structural_system_cn') or meta.get('structural_system') or '未注明（待核实）'))}；<strong>抗震参数：</strong>{esc(_format_seismic_summary(meta))}。</p>
     <table>
       <thead><tr><th>材料类别</th><th>适用部位 / 符号</th><th>原设计标注</th><th>等效换算与安全提示</th></tr></thead>
       <tbody>{"".join(mat_rows)}</tbody>
@@ -273,16 +450,13 @@ def render_html(ir: dict, base_dir: Path) -> str:
   </section>
 
   <section>
-    <h2>二、新旧规范演进对比（按 {esc(cls_desc)} 对标）</h2>
-    <table>
-      <thead><tr><th style="width:15%">核查项</th><th style="width:22%">原设计取值（{esc(orig_yr)}）</th><th style="width:25%">现行要求（{esc(cls_desc)}）</th><th style="width:9%">风险</th><th>加固改造重点建议</th></tr></thead>
-      <tbody>{"".join(code_rows)}</tbody>
-    </table>
+    <h2>二、新旧规范演进对比（按 {esc(str(cls_desc))} 对标）</h2>
+    {code_body_html}
   </section>
 
   <section>
-    <h2>三、全楼建筑 vs 结构及图面自身矛盾清单（含并排原图证据截图）</h2>
-    {"".join(diff_cards)}
+    <h2>{esc(diff_sec_title)}</h2>
+    {diff_body_html}
   </section>
 
   <section>

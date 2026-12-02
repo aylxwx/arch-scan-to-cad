@@ -1,108 +1,89 @@
 ---
 name: arch-scan-to-cad
 description: >-
-  Convert legacy scanned or photographed Chinese architectural and structural
-  blueprints (PDF/images) into standardized 22G101 AutoCAD+TSSD/YJK-compatible
-  DXF drawings plus P1.5 code-evolution and arch-vs-struct diff audit reports.
-  Use when digitizing, redrafting, verifying, or auditing old structural/architectural
-  drawings, or when extending an existing building to additional floors.
+  将中国老建筑/结构扫描图纸、蓝图、PDF或手机实拍照片识别并转换为符合 22G101 平法与 AutoCAD+探索者 TSSD/YJK 标准的 DXF 施工图，并输出新旧规范演进与结构审计报告。支持完整建施+结施套装、仅结构图、残缺/单页/局部详图及纯识图审计等多种场景，兼容多种大模型与 Agent。
+  Convert legacy scanned or photographed Chinese architectural/structural blueprints (full sets, struct-only, or partial/single sheets) into standardized 22G101 AutoCAD+TSSD/YJK-compatible DXF drawings and engineering code/conflict audit reports.
 ---
 
-# Arch-Scan-to-CAD Production Skill (22G101 + TSSD/YJK)
+# 老建筑/结构扫描图转标准 CAD 通用技能（`22G101` + TSSD/YJK）
 
-An LLM-First, deterministic-shell workflow for turning legacy Chinese blueprints (1980s–2000s scans, blueprints, or phone photos) into production-grade AutoCAD + 探索者 TSSD `.dxf` drawings and engineering audit reports.
+本 Skill 采用 **“大模型理解推理 + 确定性脚本出图校验”** 架构，适用于各年代中国建筑/结构扫描件、蓝图 PDF、散页图片及手机实拍图。既可在配备 `scripts/` 的工程仓库内一键产出生产级 DXF 与交互式 HTML 审计报告，也可脱离仓库在其他 Agent 环境中平滑降级为通用识图审计与 `ezdxf` 出图工作流。
 
 ---
 
-## Core Safety Red Lines (Non-Negotiable)
+## 一、四条不可妥协的工程红线
 
-1. **Understand-Then-Redraw, NEVER Trace (`ADR-009`)**: ALWAYS comprehend the structural mechanics, load paths, and member geometry first, then **regenerate cleanly under the latest `22G101` Pingfa + 探索者 TSSD drafting conventions**. Drawing expression MAY differ from 1980s–2000s drafting habits (e.g., translating traditional elevations to `22G101-1` Pingfa + in-situ section overrides, standard `22G101` column schedules + `COLU_DIM` eccentricities, bottom/top rebar layer separation, dropped-slab `DOTS` hatch, default-thickness omission, clean `GB/T 50105` precast slab diagonals, `3+3` red additional stirrups), while **engineering substance** (exact geometry, load paths, original rebar grades/counts/diameters, original concrete/masonry grades) remains **100% faithful**.
-2. **Historical Material Faithfulness**: NEVER silently upgrade obsolete grades (`HPB235 → HPB300`, `HRB335 → HRB400`, `200# → C20`, `300# → C30`). Preserve literal original grades (`HPB235` = `%%130`, `HRB335` = `%%131`, `200# ≈ C18`, `300# ≈ C28`) and print a prominent red disclaimer box on EVERY sheet.
-3. **Zero Fabrication**: NEVER invent missing/occluded rebar, sections, or missing sheets. Tag every low-confidence or missing item into `review_items` (`CHECK_REVIEW` revcloud layer) and `missing_sheet_refs`.
-4. **Cross-Device Portability**: NEVER hardcode machine-local absolute paths in committed scripts or docs. Use CLI arguments or relative paths; keep raw PDFs/DXFs/outputs under git-ignored `outputs/` / `data/`.
-
----
-
-## 4-Gate Interactive Workflow (`/grill-me` Standard)
-
-Never blindly redraft an entire building in one shot. Confirm engineering choices with the designer at 4 checkpoints:
-
-### Gate ①: General Notes (`结施1`), Catalog Missing-Sheet Reconnaissance & Code-Comparison Baseline
-1. Inspect raw PDFs with `scripts/preprocess.py inspect` (check native embedded image pixels vs PDF page size to avoid A4-container DPI traps).
-2. Render `目录`, `结施1`, and `建施1` / `建施门窗表` with `scripts/preprocess.py render` + `crop` (use `--enhance blueprint` for blue-line scans, `--enhance shadow` for phone photos). Immediately audit **drawing catalog vs surviving sheets** to establish the complete `missing_sheet_refs` chain (`[待补:缺结施XX]`) — NEVER fabricate missing beam/column/stair details.
-3. Extract design year, seismic parameters, concrete/rebar/masonry grades (including pre-1989 `100#/200#/300#` concrete grades — preserve literally and warn against `C10/C20/C30` substitution!), and `QL`/`GZ` detail rebar by 1:1 zooming ambiguous symbols.
-4. Confirm with designer: appraisal code class (**A / B / C 类** per `GB 55021`/`GB 50023`) and any literal-vs-suspected-typo notes.
-
-### Gate ②: Grid System, Fractional Axes & 0mm Mathematical Closure
-1. Crop all 4 axis strips (`scripts/preprocess.py axis-bands`) to read bay dimensions, GB/T 50105 stacked fractional axes (`1/4`, `1/K`, `2/F`, `1/L`), and total lengths.
-2. Verify **exact 0mm closure** (`sum(bays) == total_length`) in both X and Y, including seismic/settlement-joint double axes (e.g. `120mm` / `300mm` / `360mm`) and north/south staggered or podium/annex sub-grids.
-3. Confirm with designer: symmetry expansion (expand omitted symmetric wings fully unless asymmetric walls/beams exist).
-
-### Gate ③: Member Reading, Co-Eccentricity Calibration & Arch-vs-Struct Audit
-1. **Pixel-Calibrate Wall Thicknesses & `GZ` Flush Envelopes**: Measure actual wall pixel widths on the beam/wall plan calibrated against outer grid anchors. Distinguish `370mm` walls (typically `250mm` outer / `120mm` inner offset = `±65mm`) vs `240mm` walls, and size every `GZ` (`370×370`, `370×240`, `240×240`) to match with **0mm flush envelope**.
-2. **Calibrate Frame Column & Beam Co-Eccentricity (`边梁/走道梁外皮齐柱外皮`)**:
-   - NEVER leave eccentric RC columns centered (`b/2, h/2`) AND NEVER leave exterior perimeter or corridor frame beams centered (`offset_mm = 0`) when the columns on that axis are eccentric!
-   - Read exact `west_mm/east_mm/south_mm/north_mm` across **EVERY story step-down** (`1~7F → 8~9F → RF → MR`) from plan outer dims (`250`/`225`), frame elevations (`K1L1~3`/`K2L1~4`/`K6L1`), penthouse plans, AND pixel-width checks on scans.
-   - Set matching `offset_mm = ±(col_outer - 0.5*b)` on ALL exterior facade beams, protruding stairwell exterior spans (splitting cleanly at the transition column with `hide_label: True` on the continuation segment), and central corridor beams — cross-verified by `YKB` bay-length asymmetry (e.g., `l=3230/3255` vs interior `3130`) and `建施` wall-column flush lines!
-   - Annotate representative eccentric axes via compact linear dimensions (`TSSD_CDIM_100`, `COLU_DIM`).
-3. **Audit Door/Window Openings from Arch Drawings**: Read `门窗表` + corresponding floor `建施` plan for exact opening widths (`C1~C8`, `M1~M5`, `FHM`) and verify openings never intersect abutting transverse walls.
-4. **Mandatory Column/GZ/Wall Overlay Audit**: Before drawing CAD, project all modeled `columns` (`GZ`/`KZ`), `walls`, and `pile_caps` back onto the calibrated original scan image as green boxes and visually inspect! This catches missed off-axis `GZ` (window jambs, lintel beam piers, elevator dividers, secondary beam supports), wrong column widths, and false extra members in seconds.
-5. **Audit Real Slab Supports & Beam-Avoiding Negative Bar Labels**: Every slab panel boundary and negative bar MUST terminate on a REAL wall or beam (NEVER leave a negative bar floating in mid-air!). Place every negative-bar spec (`Φ8@200`, `Φ12@200`) and `(orig_tag)` cleanly on **ONE clear side** of the support beam/wall (`>= 240mm` from centerline), NEVER centered on top of the beam/wall lines.
-6. **P1.5 Full-Building Arch-vs-Struct & Internal-Contradiction Audit**: Compare `建施` vs `结施` column grids, heavy partition walls without supporting beams, dropped-slab depths vs architectural build-up, asymmetric rooms, AND multi-floor internal defects:
-   - **Precast Pile Count Verification**: Manually count EVERY drawn pile per cap (`KZJ1~N`) vs the original drawing's printed total (catches classic `221 vs 222` hand-count discrepancies!);
-   - **Bracketed Multi-Floor Detail Disambiguation & Floor Exceptions**: Disambiguate parenthesized beam elevations (`K1L1(K1L1a)`, `K2L3(K2L3a) 无⑧筋`) strictly per floor (`ADR-006` 1-floor-per-sheet!) and catch floor-specific heavy-load rooms (`6F` X-ray `h=120`) or single-floor openings (`仅九层楼面有`);
-   - Staircase detail sheet numbers (`T1`/`T2`) vs actual staircase bay axes & dimensions;
-   - Cantilever beam elevation rebar vs its own adjacent cross-section `1-1` rebar;
-   - Precast `YKB` plank nominal span (`36`/`45`/`60`) vs actual axis-to-axis bay distance across floors (`YKB36-46` in a `4500mm` bay = 900mm short typo!);
-   - Upper-floor wing setback / parapet boundaries (`建施` roof termination vs `结施` parapet outline), top-story sudden height jumps, and RC frame column downgrades to `GZ` (whip-effect weak top stories);
-   - Seismic-joint double walls sharing a monolithic strip footing (`不兼沉降缝`) or undersized settlement joints (`120mm`) combined with general-notes soil-softening warnings;
-   - Footnotes below legacy hand-tabulated steel schedules omitting corbels or columns (`挑耳筋/柱筋未作统计`);
-   - Roof penthouse/machine-room total area vs 30% roof-area seismic threshold, printed-total typos (`6000→9000`), systematic copied-span typos across stacked elevations (`B~C 3300 vs 3900`), and cross-sheet elevation/drainage-slope conflicts (`4.170` struct vs `4.180` 1% slope, `24.300` vs `24.100`, sloped roof ridge/eave heights);
-   - Handwritten field modification notes & X-marks on original blueprints (e.g., lowered cantilever ground-beam tops, added trench openings, "防空洞" site warnings), misapplied live-load/door-window tables from sibling buildings, missing-sheet index chains (`结施 24~50`), and phone-photo folded-corner occlusions;
-   - Symmetric strip footing widths (`J5` vs `J4`) and inverted-T column strip footings (`TJ1/TJ2` + `JZL` rib beams + cantilevered ground beams) on Foundation plans (`floor_type="foundation"`).
-   - **22G101-1 §4.2.4 & General-Note Fidelity**: Annotate symmetric intermediate beam supports ONCE (one side only) to prevent span label clutter; verify non-default general-note rules such as **`4Φ8@50` (`count_each_side=4`)** additional stirrups instead of defaulting to `3+3`; explicitly declare `free_edges` (`["top"]`, `["top","left","right"]`) on every 3-sided supported landing/balcony/canopy so free slab edges NEVER lack boundary lines (`SLAB_EDGE`)!
-   Capture side-by-side blueprint crops for every finding in the HTML report.
-
-### Gate ④: Deterministic Validation, DXF Generation & 4-Layer Pre-Delivery Verification
-Run the thin deterministic toolchain (`.venv\Scripts\python.exe`):
-```powershell
-# 1. Hard validate IR (0mm grid closure + legacy-grade faithfulness + GZ-wall flush + BEAM_OUTSIDE_COLUMN + shapely slab-support & foundation/pile check)
-.\.venv\Scripts\python.exe scripts\validate_ir.py outputs\<case>\<case>_full_ir.json --out outputs\<case>\validation_report.json
-
-# 2. Generate combined + split TSSD/YJK-compatible DXF (supports piles/foundation + standard floors + right-panel custom_tables)
-.\.venv\Scripts\python.exe scripts\render_dxf.py outputs\<case>\<case>_full_ir.json --out outputs\<case>\<case>_FULL_22G101_vN.dxf --split-sheets --preview-dir outputs\<case>\previews_vN
-
-# 3. Generate self-contained P1.5 HTML + Markdown audit report (includes Chapter 5 missing-sheet audit table)
-.\.venv\Scripts\python.exe scripts\render_report.py outputs\<case>\<case>_full_ir.json --out-md outputs\<case>\<case>_FULL_report.md --out-html outputs\<case>\<case>_FULL_report.html
-```
-
-**Mandatory 4-Layer Self-Audit Before Delivering to User**:
-1. **`validate_ir.py` exits 0**: `errors == 0`, `GRID_CLOSURE_OK` on all floors, `GZ_WALL_FLUSH_OK` on all masonry floors, **`FRAME_BEAM_COL_CONTAINED_OK`** (`0` `BEAM_OUTSIDE_COLUMN` errors on all frame floors!), `FOUNDATION_OK` on foundation/piles, `SLAB_SUPPORTS_OK` on all slab floors.
-2. **Programmatic DXF Entity Check (ALL combined + split sheets)**:
-   - `100%` of `TEXT` entities have pure `(halign=0, valign=0)` alignment, explicit `width=0.7`, `0` bare Unicode `Φ/φ/∅` (`bad_rebar == 0`), AND **`0` SHX-unsupported Unicode glyphs (`bad_shx == 0`: zero `①~⑩`, `→`, `≈`, `≤`, `≥`, `·`, `γ` that render as `?` in AutoCAD `tssdeng.shx+hztxt.shx`!)**;
-   - `0` unclosed `WALL`/`FND_STRIP`/`FND_ISO`/`FND_PILE`/`COLU`/`COLU_GZ` polylines AND `0` dashed top/shoulder lines on sloped foundations (`dashed_strip == 0`);
-   - **4 Mandatory Native-`LINE` Beam Open-Junction Gates** (`BEAM` & `FND_BEAM`):
-     - `beam_non_line == 0` (`100%` native AutoCAD `LINE`, zero closed beam boxes!);
-     - `beam_in_col == 0` (zero beam lines penetrating column/GZ interiors);
-     - `beam_in_beam == 0` (zero beam lines crossing through intersecting beam mouths — mathematically proves 100% open `T`/`+` junctions!);
-     - `beam_on_obs_dup == 0` (zero duplicate cyan lines pasted over column/wall borders);
-   - `100%` of `SLAB_REIN_BOT` & `SLAB_REIN_TOP` are `LWPOLYLINE` with `const_width=50.0`, `0` zero-length mirrored negative bars;
-   - `100%` consistent `[Sxx-DIFF-NN]` cross-references between DXF sheet footnotes and P1.5 HTML/Markdown report.
-3. **Scan / Phone-Photo Homography Overlay Check**: Verify column/GZ/beam/pile-cap overlay on calibrated original blueprint (using **4-corner perspective homography** for mobile-phone photographed drawings!) shows zero missed/extra members.
-4. **High-DPI Zoom Visual Audit**: Render and visually inspect macro PNGs of:
-   - **Exterior corner columns & corridor axes**: verify perimeter & corridor beams align **0mm flush with column outer/corridor faces** (`边梁/走道梁齐柱外皮`), stepped stairwell transitions absorb offsets cleanly inside the column, and `TSSD_CDIM_100` (`COLU_DIM`) dimensions are crisp;
-   - **Beam `T`, `+`, and `L` junctions** (solid `BEAM`, dashed `SLAB`, and `FND_BEAM`): verify ALL intersecting beam mouths break open into crisp 90° inner L-corners, 2-beam L-corners close dead-square, and auto-snapped secondary/cantilever beams have zero air gaps;
-   - **Foundation `22G101-3` widest-base-line-only footings**: verify `TJBp`/`DJp`/`JZL` Pingfa labels have zero omitted bays, `TSSD_FDIM_100` (`PUB_DIM`) base dimensions are readable, merged twin/eccentric/circular footings, inverted-T column strip footings & `FND_PILE` pile caps/piles are exact;
-   - **3-Sided/Cantilevered Free Slab Edges, Exterior Stairs & Dense Rebar**: verify every beamless free edge (`free_edges`) draws a crisp continuous `SLAB_EDGE` line flush with supporting beam tips, `stair_flight` treads & labels clear dimension bands, `3+3` or `4+4` red `BEAM_ADD` ticks match general notes, `[待补:缺结施XX]` tags are clear, and orthogonal slab rebar/negative bars have zero crossings or `?` glyphs.
+1. **先理解再重绘，严禁机械描图**：必须先读懂结构传力路径、构件几何关系与配筋意图，再按现行 **`22G101` 平法 + 探索者 TSSD** 制图规范重新生成干净图纸。图面表达方式可按现行平法升级（如老立面剖面转 `22G101-1` 集中/原位标注、老基础剖切转 `22G101-3` 平法、板底/板面钢筋分层分色、预制板简洁表达），但**工程实质**（几何尺寸、偏心、传力路径、原钢筋牌号/根数/直径、原混凝土/砌体标号）必须 **100% 忠实于原图**。
+2. **历史材料牌号严保真**：严禁暗自将旧牌号替换为现行等级（如 `HPB235 → HPB300`、`HRB335 → HRB400`、`200# → C20`、`300# → C30`）。图纸必须保留原牌号及 TSSD 编码（`HPB235`=`%%130`、`HRB335`=`%%131`、`HRB400`=`%%132`，`200#≈C18`、`300#≈C28`），并在每张图纸显眼位置打印红色保真声明框；缺失总说明时亦须打印“材料依据缺失待核实”声明。
+3. **零编造与显性留疑**：严禁凭空补全遮挡、模糊或缺失图纸的截面、配筋与详图。凡无法直接核实的项，一律写入待核查清单并在 CAD 图面以 `CHECK_REVIEW` 修订云线及 `[待补:缺XX]` 显性标出。
+4. **跨设备与跨平台可移植**：严禁在脚本、IR 或文档中硬编码本机绝对路径或特定操作系统命令；原始大体积 PDF/影像与生成产物放在忽略目录（如 `outputs/`、`data/`），脚本调用使用相对路径与命令行参数。
 
 ---
 
-## Reference Documentation (Progressive Disclosure)
+## 二、Step 0：输入盘点与四模式智能路由
 
-- **AutoCAD + TSSD + `ezdxf` Pitfalls & Exact Drafting Specs** (READ before editing `render_dxf.py` or authoring new IR builders): [autocad-tssd-pitfalls.md](./references/autocad-tssd-pitfalls.md)
-- **Repository Domain Knowledge**:
-  - `docs/knowledge/cad-ezdxf-tssd-spec.md` — Full TSSD/YJK layer table, styles, and real-template benchmarks
-  - `docs/knowledge/design-codes-evolution.md` — Historical-to-modern Chinese code mapping (A/B/C classes, `200#/300#`, `HPB235/HRB335`)
-  - `docs/knowledge/drafting-22g101-mapping.md` — Traditional detail / `03G101` → `22G101` translation rules
-  - `docs/knowledge/ir-schema-v0.1.md` — Structural semantic IR schema
-  - `docs/knowledge/vision-preprocessing-playbook.md` — PDF pixel decoding, dewarping, and denoising strategies
+收到用户图纸或指令后，**先盘点现有文件与用户诉求，再自动选定工作模式**，绝不因缺少建筑图、缺少总说明或只有几张残缺照片而报错阻断：
+
+| 模式 | 典型输入特征 | 交互确认节奏 | 缺失信息处理 | 交付产物 |
+| :--- | :--- | :--- | :--- | :--- |
+| **模式 A：完整建+结套装** | 同时有较完整的 `建施` + `结施`（含目录/总说明） | **3~4 个关键节点**确认（总说明与规范分类→轴网→疑点与建结差异→整体验收） | 缺个别详图页入 `missing_sheet_refs` 显性留白 | 全套 `22G101` DXF + 规范演进与**建结差异**审计报告 |
+| **模式 B：仅结构图** | 仅有 `结施` 图纸，无 `建施`（最常见工程场景） | **2~3 个关键节点**确认（总说明/规范→轴网→图内矛盾与待补项） | **自动跳过建结比对**；无建筑门窗表时按结构图洞口/圈梁线索实绘并标待核实 | `22G101` DXF + 规范演进与**结构图内矛盾**审计报告 |
+| **模式 C：残缺/单页/散拍轻量模式** | 仅某几层、单张梁/板/基础图、局部详图、手机散拍，或缺少 `结施1` 总说明/目录 | **1~2 次轻量确认**（核对轴网/关键模糊数后立即开工） | 缺总说明/抗震参数/材料牌号不阻断：`input_mode="partial"`，标 `[缺总说明·待补]`；单层可仅出梁图或板图（`sheet_modes`） | 局部/单层 `22G101` DXF + 缺失依据清单与简版审计报告 |
+| **模式 D：纯识图审计 / 仅建筑底图** | 用户只要求读图、查错、规范对标，或仅提供 `建施` 要求转轴网墙洞底图 | **1 次确认**需求口径与鉴定分类（A/B/C 类） | 按需不出结构配筋 DXF，或仅输出轴网/承重墙/洞口建筑参考底图 | 结构识图与规范审计报告，或建筑参考底图 DXF |
+
+> **环境自检与混合降级**：开始工具步骤前，先检查当前工作区是否存在 `scripts/preprocess.py`、`scripts/validate_ir.py`、`scripts/render_dxf.py`、`scripts/render_report.py`。
+> - **存在（仓库模式）**：优先调用仓库确定性 Python 工具链，确保几何闭合、避让与门禁零误差。
+> - **不存在（脱离仓库独立模式）**：不报错；按 `references/input-and-image-prep.md` 与 `references/ir-schema-and-tools.md` 中的通用 Python（`PIL`/`OpenCV`/`ezdxf`/`shapely`）降级方案完成识图预处理、结构审计或标准 DXF 生成。
+
+---
+
+## 三、通用分阶段工作流（按 Step 0 模式自动裁剪）
+
+> **跨 Agent 交互原则**：不要盲目一口气画完整栋建筑。在关键节点向用户汇报已读信息与存疑项，给出清晰推荐选项请用户拍板后再推进下一步（单页/残缺图自动合并为 1~2 次精简确认）。
+
+### 阶段 1：图纸预处理、目录/缺页摸底与材料基准
+1. **原生分辨率解码与图像增强**：对 PDF 先检查页内嵌入图像原生像素（严防 A4 容器按低 DPI 渲染糊图）；蓝图用 R 通道去黄增强，手机实拍用 LAB 背景除法去影增强，淡铅/灰白扫描用 Gamma 增强，保留原始图作对照。
+2. **目录与缺页审计**（若有目录）：逐页比对目录与实际现存图纸，建立完整 `missing_sheet_refs` 链（`[待补:缺XX]`）。若无目录或属残缺散页，直接记录“现有页清单 + 已知外引缺失图号”。
+3. **提取材料与规范基准**（若有总说明）：读取设计年代、抗震参数、混凝土/钢筋/砌体旧牌号，1:1 放大核对模糊钢筋符号与默认构造规定（如非默认附加箍筋肢数/间距、默认板厚）。若无总说明，明确告知用户缺失项并记录为待补，询问预期鉴定对标分类（`GB 50023` A/B/C 类或仅现状保真转绘）。
+   - *详细方法与命令见*：`references/input-and-image-prep.md`、`references/structural-reading-audit.md`。
+
+### 阶段 2：轴网解析与 0mm 数学闭合
+1. 裁切四向轴号与尺寸条带，精确读取分轴距、分数/附加轴号（如 `1/4`、`2/F`）、变形缝双轴及总尺寸。
+2. 在 X、Y 两向执行 **0mm 数学闭合验证**（`sum(分轴距) == 标注总长`）；若原图总尺寸或分尺寸本身存在笔误，标注差异并请用户拍板基准。
+3. 若原图采用对称简画，确认是否展开为全平面（展开前须核查是否存在不对称构件或房间）。
+
+### 阶段 3：构件语义识图、几何校准与多维审计
+1. **分体系精确识图**（按当前图纸所属体系执行）：
+   - **竖向与偏心校准**：砌体墙须像素标定真实墙厚及内外不对称偏心，确保全部构造柱与相交墙外皮 **0mm 齐平**；RC 框架须逐层核实柱截面缩减与轴线偏心，并使外边梁/走道梁外皮严格齐柱外皮（**严禁柱梁各自居中导致梁悬出柱外**）。
+   - **梁板与支座核查**：拆分多楼层合并括号编号；核实梁原位变截面/悬挑配筋与真实支座；每根板负筋必须落在真实墙/梁支座上；所有三面支承或悬挑自由边必须显式声明 `free_edges` 绘制连续 `SLAB_EDGE`。
+   - **基础与桩基**：老剖切号优先转 `22G101-3` 平法（或保留完整规范剖切符号且零漏标），坡形基础仅绘最宽底边实线并加注偏心分寸；桩基逐承台人工实点数桩并核对总计。
+2. **反投影叠图自检**：将建模后的柱/构造柱/墙/梁/承台轮廓反投影叠加到原图（手机照须用 4 点透视单应性变换）进行目视复查，快速抓出漏柱、偏位与多余构件。
+3. **分级工程审计**：
+   - **所有模式必查**：图内自相矛盾（跨层复用跨长笔误、立面 vs 剖面钢筋矛盾、预制板名义跨长 vs 轴距错配、桩数/表内算术错、手写变更、错用荷载表、缺页链）；
+   - **仅模式 A（有建筑图）追加**：建结轴网/墙柱/洞口比对、重隔墙无梁支承、降板与找坡标高冲突、退台与楼梯间核对；为高风险差异截取原图证据。
+   - *完整体系核查与审计清单见*：`references/structural-reading-audit.md`。
+
+### 阶段 4：IR 校验、22G101 DXF 生成与 4 层交付门禁
+1. 生成或更新结构语义 IR JSON（残缺/仅结构图使用最小兼容字段，见 `references/ir-schema-and-tools.md`）。
+2. 执行确定性校验、DXF 生成与报告渲染（模式 D 纯审计可跳过 DXF）：
+   - 校验：`python scripts/validate_ir.py <ir.json> --out <validation.json>`（残缺缺总说明时支持 `--partial` 或 IR 内声明 `input_mode="partial"`）；
+   - 出图：`python scripts/render_dxf.py <ir.json> --out <out.dxf> --split-sheets --preview-dir <previews>`；
+   - 报告：`python scripts/render_report.py <ir.json> --out-md <report.md> --out-html <report.html>`。
+3. **交付前必须通过 4 层自检**（详见 `references/cad-tssd-22g101.md` 第 7 章）：
+   - **门禁 ① IR 硬校验**：`errors == 0`（轴网 0mm 闭合、牌号保真、构造柱齐墙、框架梁收敛柱内、板支座真实）。
+   - **门禁 ② DXF 程序化实体审计**：100% 文字 `(halign=0, valign=0)` 且 `width=0.7`、`bad_rebar == 0`、**`bad_shx == 0`**（严禁在 AutoCAD SHX 字体中变 `?` 的字符）；全梁 100% 纯 `LINE` 且开口 T/+（`beam_non_line=0`、`beam_in_col=0`、`beam_in_beam=0`、`beam_on_obs_dup=0`）；墙/柱/基础 100% 闭合且无多余坡顶虚线（`dashed_strip=0`）；板筋均为 `const_width=50mm` 加粗 `PL`。
+   - **门禁 ③ 原图叠图核验**：扫描图线性校准 / 手机实拍 4 点单应性叠图零漏项。
+   - **门禁 ④ 高清局部目视复检**：放大复查角柱与梁偏心、T/+/L 梁口、基础平法与分寸、自由边板边线、密集配筋与文字避让，确认无遮挡、无错位、无 `?` 乱码后再交付。
+
+---
+
+## 四、按需参考文档索引（Progressive Disclosure）
+
+为节省上下文并适配不同能力模型，**不要一次性通读全部参考文档**，按当前所处阶段按需读取：
+
+| 当前阶段 / 需求 | 按需读取的参考文档 | 核心内容 |
+| :--- | :--- | :--- |
+| 刚拿到 PDF / 扫描件 / 手机照片，需解码、去影、切片、叠图 | [references/input-and-image-prep.md](./references/input-and-image-prep.md) | 原生像素防降采样、蓝图/手机照增强、轴网条带、4 点透视单应性与跨 OS 命令 |
+| 正在读图识构件、对标新旧规范、做图内矛盾/建结审计或处理残缺图 | [references/structural-reading-audit.md](./references/structural-reading-audit.md) | 多结构体系识图核查、历史牌号与规范演进、图内矛盾/建结审计清单、残缺图降级细则 |
+| 正在编写/调整 CAD 渲染、排查 AutoCAD/TSSD 显示或执行 4 层门禁 | [references/cad-tssd-22g101.md](./references/cad-tssd-22g101.md) | 完整 TSSD/YJK 图层表、SHX 防问号铁律、梁柱墙几何布尔、板筋/自由边、基础平法、4 层门禁 |
+| 正在构建结构语义 IR、调用仓库脚本或脱离仓库独立出图 | [references/ir-schema-and-tools.md](./references/ir-schema-and-tools.md) | 最小 IR 契约（含残缺/单页/仅结构图字段）、仓库 CLI 清单、无脚本时的 `ezdxf` 降级骨架 |
