@@ -175,7 +175,7 @@
   2. 真实工程中经常遇到“仅有结构图”“缺少总说明/目录”“单页/局部残缺图纸或手机散拍”以及多模型/多 Agent（Antigravity、Claude Code、Codex、Cursor、Gemini CLI 等）协同场景，同时需要易阅读维护的中文文档；
   3. 只读排查还发现 `render_dxf.py` 存在 `include_default_kz_table` 默认 `True` 与硬编码旧样例材料声明、`render_report.py` 在缺 `seismic`/`materials` 时 `KeyError` 崩溃、`validate_ir.py` 在缺总说明时因 `MAT_NO_REBAR` 硬报错阻断等隐患。
 - **决策**：
-  1. **混合兼容 + 渐进式披露中文架构**：将 `.agents/skills/arch-scan-to-cad/SKILL.md` 精简为 **~90 行中文主入口**（保留中英双语 YAML `description` 触发头、4 条工程红线、Step 0 四模式路由、通用四阶段流程与按需加载索引），将原 12 节单体 pitfalls 彻底去除样例痕迹并重构为 4 份自包含中文主题参考文档（`references/input-and-image-prep.md`、`structural-reading-audit.md`、`cad-tssd-22g101.md`、`ir-schema-and-tools.md`）；仓库内自动调用 `scripts/`，脱离仓库单独安装到其他 Agent 时平滑降级；
+  1. **混合兼容 + 渐进式披露中文架构**：将 `.agents/skills/arch-scan-to-cad/SKILL.md` 精简为 **~96 行中文主入口**（保留中英双语 YAML `description` 触发头、4 条工程红线、Step 0 四模式路由、跨 Agent 通用「交互式逐项对齐协议」内置逐题追问与推荐选项机制、通用四阶段流程与按需加载索引），将原 12 节单体 pitfalls 彻底去除样例痕迹并重构为 4 份自包含中文主题参考文档（`references/input-and-image-prep.md`、`structural-reading-audit.md`、`cad-tssd-22g101.md`、`ir-schema-and-tools.md`）；仓库内自动调用 `scripts/`，脱离仓库单独安装到其他 Agent 时平滑降级；
   2. **四模式智能分流（Mode A / B / C / D）**：支持完整建+结、仅结构图（自动跳过建结比对，聚焦图内矛盾审计）、残缺/单页/缺总说明轻量通道（1~2 次确认，缺项显性标 `[待补]` 不阻断）以及纯识图审计/建筑底图模式；
   3. **配套脚本向后兼容防阻断加固**：
      - `scripts/validate_ir.py` 支持 `input_mode="partial"` / `materials.missing_general_notes` / `--partial` 降级告警放行，支持 `"UNKNOWN"` 钢筋牌号占位，并清理历史死代码；
