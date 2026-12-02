@@ -1,0 +1,60 @@
+# === Operating System & Editors ===
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# === Environment & Secrets ===
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# === Python ===
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.ipynb_checkpoints/
+
+# === Node / Frontend (if used) ===
+node_modules/
+.next/
+.vite/
+coverage/
+
+# === Logs & Temp ===
+*.log
+logs/
+tmp/
+temp/
+
+# === Large Datasets, Models & CAD Artifacts ===
+# 原始扫描图纸、权重文件和测试产物默认不入库；如需保留极小测试样本可显式 git add -f
+data/
+models/
+weights/
+checkpoints/
+outputs/
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.safetensors
+*.tif
+*.tiff
+*.dwg
+*.dxf
+*.bak

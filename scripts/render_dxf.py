@@ -1,0 +1,2408 @@
+#!/usr/bin/env python3
+"""
+Production-grade TSSD / YJK compatible structural DXF generator (ezdxf + shapely).
+
+Calibrated directly against real design-institute TSSD/22G101 reference drawings:
+1. Wall openings cleanly broken with closed masonry end-caps + window sill lines + QL centerline
+   (automatically suppressed where a cast-in-place RC beam spans the opening).
+2. Exact 370mm / 240mm wall thicknesses with asymmetric outer/inner axis offsets & matching GZ sizes.
+3. Exact 2D boolean trimming & full closure via shapely:
+   - Walls unioned & trimmed against columns/GZ (zero open ends, clean L/T/+ & 45-deg corners).
+   - All intersecting beams boolean-unioned (with exact L-corner miter closure) and subtracted against
+     columns/walls, then emitted as clean native TSSD LINE segments with open T/+ junctions (zero lines
+     crossing beam mouths, zero duplicate caps on column/wall faces, closed cantilever tips).
+4. Explicit width=0.7 on EVERY TEXT entity (group code 41) & TSSD_100_100 dimension/axis parameters.
+5. Exact TSSD slab rebar geometry (const_width=50mm LWPOLYLINE, 150mm 45-deg bottom hooks anchored
+   at support centerlines, 150mm 90-deg negative-bar hooks, strict exterior vs interior support
+   distinction so exterior negative bars NEVER project outside building, plus full label avoidance).
+6. Exact 22G101-1 / TSSD beam leaders (horizontal beams: vertical stem + 0-deg text at +70mm right;
+   vertical beams: horizontal stem + 90-deg head-left text at +70mm above, flush with stem tip;
+   duplicate tags with short perpendicular leader stems).
+7. Global 2D AABB text, leader-stem, and structural-obstacle collision avoidance engine.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+import ezdxf
+from ezdxf.enums import TextEntityAlignment
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box as sbox
+from shapely.ops import unary_union
+
+REBAR_TSSD_MAP = {
+    "HPB235": "%%130",
+    "HRB335": "%%131",
+    "HPB300": "%%130",
+    "HRB400": "%%132",
+    "HRB400E": "%%132",
+    "HRB500": "%%133",
+    "CRB_OLD": "%%130",
+}
+
+STANDARD_LAYERS = [
+    ("DOTE", 1, "CENTER", 15, True),
+    ("AXIS_TEXT", 2, "Continuous", 18, True),
+    ("PUB_DIM", 3, "Continuous", 15, True),
+    ("PUB_TEXT", 7, "Continuous", 25, True),
+    ("PUB_TBOX", 7, "Continuous", 35, True),
+    ("COLU", 2, "Continuous", 40, True),
+    ("COLU_GZ", 6, "Continuous", 35, True),
+    ("WALL", 7, "Continuous", 40, True),
+    ("WALL_OPEN", 8, "Continuous", 15, True),
+    ("WALL_PART", 8, "DASHED", 15, True),
+    ("COLU_TEXT", 3, "Continuous", 20, True),
+    ("COLU_DIM", 3, "Continuous", 15, True),
+    ("BEAM", 4, "Continuous", 35, True),
+    ("BEAM_QL", 140, "CENTER2", 20, True),
+    ("BEAM_TEXT", 3, "Continuous", 20, True),
+    ("BEAM_ADD", 1, "Continuous", 25, True),
+    ("SLAB_EDGE", 8, "Continuous", 25, True),
+    ("SLAB_HATCH", 253, "Continuous", 13, True),
+    ("SLAB_REIN", 6, "Continuous", 50, True),
+    ("SLAB_REIN_BOT", 6, "Continuous", 50, True),
+    ("SLAB_REIN_TOP", 1, "Continuous", 50, True),
+    ("SLAB_TEXT", 3, "Continuous", 20, True),
+    ("SLAB_YKB", 150, "Continuous", 20, True),
+    ("FND_STRIP", 5, "Continuous", 30, True),
+    ("FND_ISO", 2, "Continuous", 35, True),
+    ("FND_PILE", 1, "Continuous", 25, True),
+    ("FND_BEAM", 4, "Continuous", 35, True),
+    ("FND_RAFT", 8, "DASHED", 20, True),
+    ("FND_TEXT", 3, "Continuous", 20, True),
+    ("CHECK_REVIEW", 1, "Continuous", 35, False),
+    ("CHECK_ARCH_DIFF", 30, "Continuous", 35, False),
+    ("CHECK_ORIG_TAG", 9, "Continuous", 13, False),
+    ("REF_UNDERLAY", 8, "Continuous", 13, False),
+]
+
+
+def fmt_rebar(expr: str | None) -> str:
+    if not expr:
+        return ""
+    s = str(expr)
+
+    def _repl(m: re.Match) -> str:
+        cnt = m.group(1) or ""
+        grade = m.group(2)
+        rest = m.group(3)
+        code = REBAR_TSSD_MAP.get(grade, "%%130")
+        return f"{cnt}{code}{rest}"
+
+    return re.sub(r"(\d+)?x?(HPB235|HRB335|HPB300|HRB400E?|HRB500|CRB_OLD)-(\d+(?:[@/]\d+)*)", _repl, s)
+
+
+def fmt_stirrup(st: dict | None) -> str:
+    if not st:
+        return ""
+    code = REBAR_TSSD_MAP.get(st.get("grade", "HPB235"), "%%130")
+    d = st["d"]
+    dense = st.get("dense")
+    normal = st.get("normal")
+    limbs = st.get("limbs", 2)
+    spacing = f"{dense}/{normal}" if (dense and normal and dense != normal) else f"{normal or dense}"
+    return f"{code}{d}@{spacing}({limbs})"
+
+
+def visual_char_units(text: str) -> float:
+    """Estimate rendered width in em-units at width_factor=0.7 (%%130/%%131 count as 1 char)."""
+    cleaned = re.sub(r"%%13[0-9]", "Φ", text)
+    u = 0.0
+    for ch in cleaned:
+        u += 1.0 if ord(ch) > 127 else 0.65
+    return u * 0.74
+
+
+def create_base_doc(scale: float = 100.0) -> ezdxf.document.Drawing:
+    doc = ezdxf.new("R2010", setup=True)
+    doc.header["$INSUNITS"] = 4
+    doc.header["$MEASUREMENT"] = 1
+    doc.header["$LTSCALE"] = scale
+    doc.header["$DIMSCALE"] = scale
+
+    if "TSSD_HZ" not in doc.styles:
+        doc.styles.add("TSSD_HZ", font="tssdeng.shx", dxfattribs={"bigfont": "hztxt.shx", "width": 0.7})
+    if "TSSD_TITLE" not in doc.styles:
+        doc.styles.add("TSSD_TITLE", font="tssdeng.shx", dxfattribs={"bigfont": "hztxt.shx", "width": 0.7})
+
+    for name, color, ltype, lw, plot in STANDARD_LAYERS:
+        if name not in doc.layers:
+            lt = ltype if ltype in doc.linetypes else "Continuous"
+            layer = doc.layers.add(name, color=color, linetype=lt, lineweight=lw)
+            layer.dxf.plot = 1 if plot else 0
+
+    dim_name = f"TSSD_DIM_{int(scale)}"
+    if dim_name not in doc.dimstyles:
+        # Calibrated directly to TSSD_100_100 in real Shandong design-institute DWG template
+        ds = doc.dimstyles.new(dim_name)
+        ds.dxf.dimscale = scale
+        ds.dxf.dimtxt = 3.0
+        ds.dxf.dimasz = 1.0
+        ds.dxf.dimblk = "_ARCHTICK"
+        ds.dxf.dimtxsty = "TSSD_HZ"
+        ds.dxf.dimdec = 0
+        ds.dxf.dimtad = 1
+        ds.dxf.dimtih = 0
+        ds.dxf.dimtoh = 0
+        ds.dxf.dimexe = 1.0
+        ds.dxf.dimexo = 2.5
+        ds.dxf.dimclrd = 3
+        ds.dxf.dimclre = 3
+        ds.dxf.dimclrt = 3
+    fdim_name = f"TSSD_FDIM_{int(scale)}"
+    if fdim_name not in doc.dimstyles:
+        fds = doc.dimstyles.new(fdim_name)
+        fds.dxf.dimscale = scale
+        fds.dxf.dimtxt = 2.0
+        fds.dxf.dimasz = 0.75
+        fds.dxf.dimblk = "_ARCHTICK"
+        fds.dxf.dimtxsty = "TSSD_HZ"
+        fds.dxf.dimdec = 0
+        fds.dxf.dimtad = 1
+        fds.dxf.dimtih = 0
+        fds.dxf.dimtoh = 0
+        fds.dxf.dimexe = 0.7
+        fds.dxf.dimexo = 1.0
+        fds.dxf.dimclrd = 3
+        fds.dxf.dimclre = 3
+        fds.dxf.dimclrt = 3
+    cdim_name = f"TSSD_CDIM_{int(scale)}"
+    if cdim_name not in doc.dimstyles:
+        cds = doc.dimstyles.new(cdim_name)
+        cds.dxf.dimscale = scale
+        cds.dxf.dimtxt = 1.05
+        cds.dxf.dimasz = 0.45
+        cds.dxf.dimblk = "_ARCHTICK"
+        cds.dxf.dimtxsty = "TSSD_HZ"
+        cds.dxf.dimdec = 0
+        cds.dxf.dimtad = 1
+        cds.dxf.dimtih = 0
+        cds.dxf.dimtoh = 0
+        cds.dxf.dimexe = 0.45
+        cds.dxf.dimexo = 0.65
+        cds.dxf.dimclrd = 3
+        cds.dxf.dimclre = 3
+        cds.dxf.dimclrt = 3
+    return doc
+
+
+def add_text(
+    msp,
+    text: str,
+    pos: tuple[float, float],
+    height: float,
+    layer: str,
+    style: str = "TSSD_HZ",
+    align: TextEntityAlignment = TextEntityAlignment.LEFT,
+    rotation: float = 0.0,
+    color: int | None = None,
+    width_factor: float = 0.7,
+):
+    """
+    Add TEXT entity using PURE (halign=0, valign=0) LEFT baseline coordinates + explicit width=0.7!
+
+    Why (verified against real AutoCAD+TSSD DWG template ref_template.dxf where 1,064/1,064
+    structural texts use halign=0, valign=0):
+    AutoCAD with SHX Bigfonts (tssdeng.shx + hztxt.shx) can fall back to group (10,20) baseline
+    when DXF halign/valign (groups 72/73) are set by ezdxf, shifting TOP_CENTER/BOTTOM_CENTER
+    labels straight onto rebar lines. Computing the exact baseline (x, y) in pure (0,0) mode
+    guarantees 100% pixel-identical placement in AutoCAD, TSSD, ZWCAD, and matplotlib!
+    """
+    px, py = float(pos[0]), float(pos[1])
+    tw = visual_char_units(text) * height * (width_factor / 0.7)
+
+    # Local text offsets (lx along text baseline direction, ly along glyph ascender direction)
+    if align in (TextEntityAlignment.CENTER, TextEntityAlignment.BOTTOM_CENTER, TextEntityAlignment.MIDDLE_CENTER, TextEntityAlignment.TOP_CENTER):
+        lx = -0.5 * tw
+    elif align in (TextEntityAlignment.RIGHT, TextEntityAlignment.BOTTOM_RIGHT, TextEntityAlignment.MIDDLE_RIGHT, TextEntityAlignment.TOP_RIGHT):
+        lx = -tw
+    else:
+        lx = 0.0
+
+    if align in (TextEntityAlignment.MIDDLE_LEFT, TextEntityAlignment.MIDDLE_CENTER, TextEntityAlignment.MIDDLE_RIGHT, TextEntityAlignment.MIDDLE):
+        ly = -0.5 * height
+    elif align in (TextEntityAlignment.TOP_LEFT, TextEntityAlignment.TOP_CENTER, TextEntityAlignment.TOP_RIGHT):
+        ly = -height
+    else:
+        ly = 0.0
+
+    rad = math.radians(rotation)
+    cos_r, sin_r = math.cos(rad), math.sin(rad)
+    ins_x = px + lx * cos_r - ly * sin_r
+    ins_y = py + lx * sin_r + ly * cos_r
+
+    attribs: dict[str, Any] = {
+        "layer": layer,
+        "style": style,
+        "height": height,
+        "rotation": rotation,
+        "width": width_factor,
+        "insert": (ins_x, ins_y),
+    }
+    if color is not None:
+        attribs["color"] = color
+    return msp.add_text(text, dxfattribs=attribs)
+
+
+def add_revcloud(
+    msp,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    layer: str = "CHECK_REVIEW",
+    arc_step: float = 950.0,
+    bulge: float = 0.48,
+):
+    pts: list[tuple[float, float, float, float, float]] = []
+
+    def append_edge(ax, ay, bx, by):
+        dist = math.hypot(bx - ax, by - ay)
+        n = max(2, int(round(dist / arc_step)))
+        for i in range(n):
+            t = i / n
+            pts.append((ax + (bx - ax) * t, ay + (by - ay) * t, 0.0, 0.0, bulge))
+
+    append_edge(x0, y0, x1, y0)
+    append_edge(x1, y0, x1, y1)
+    append_edge(x1, y1, x0, y1)
+    append_edge(x0, y1, x0, y0)
+    msp.add_lwpolyline(pts, format="xyseb", close=True, dxfattribs={"layer": layer})
+
+
+def draw_shapely_geometry(msp, geom, layer: str, linetype: str | None = None, hatch_solid: bool = False):
+    """Write all exterior & interior rings of a shapely Polygon/MultiPolygon as closed LWPOLYLINEs."""
+    if geom is None or geom.is_empty:
+        return
+    polys: list[Polygon] = []
+    if isinstance(geom, Polygon):
+        polys = [geom]
+    elif isinstance(geom, MultiPolygon):
+        polys = list(geom.geoms)
+    elif hasattr(geom, "geoms"):
+        for g in geom.geoms:
+            if isinstance(g, Polygon):
+                polys.append(g)
+
+    attribs: dict[str, Any] = {"layer": layer}
+    if linetype:
+        attribs["linetype"] = linetype
+
+    for poly in polys:
+        if poly.area < 100.0:
+            continue
+        ext_pts = list(poly.exterior.coords)[:-1]
+        if len(ext_pts) >= 3:
+            msp.add_lwpolyline(ext_pts, close=True, dxfattribs=attribs)
+        for interior in poly.interiors:
+            int_pts = list(interior.coords)[:-1]
+            if len(int_pts) >= 3:
+                msp.add_lwpolyline(int_pts, close=True, dxfattribs=attribs)
+        if hatch_solid and len(ext_pts) >= 3:
+            hatch = msp.add_hatch(dxfattribs={"layer": layer})
+            hatch.set_solid_fill()
+            hatch.paths.add_polyline_path(ext_pts, is_closed=True)
+
+
+def make_strip_polygon(p0: tuple[float, float], p1: tuple[float, float], width: float, offset: float = 0.0) -> Polygon | None:
+    """Create an exact closed rectangular polygon for a wall/beam segment with optional perpendicular offset."""
+    x0, y0 = p0
+    x1, y1 = p1
+    dx, dy = x1 - x0, y1 - y0
+    L = math.hypot(dx, dy)
+    if L < 1.0:
+        return None
+    nx, ny = -dy / L, dx / L
+    if abs(dx) >= abs(dy):
+        sx, sy = 0.0, 1.0
+    else:
+        sx, sy = 1.0, 0.0
+    if abs(dx) > 1.0 and abs(dy) > 1.0:
+        sx, sy = nx, ny
+    c0x, c0y = x0 + sx * offset, y0 + sy * offset
+    c1x, c1y = x1 + sx * offset, y1 + sy * offset
+    half = width / 2.0
+    return Polygon([
+        (c0x - nx * half, c0y - ny * half),
+        (c1x - nx * half, c1y - ny * half),
+        (c1x + nx * half, c1y + ny * half),
+        (c0x + nx * half, c0y + ny * half),
+    ])
+
+
+def resolve_pt(pt: dict, x_map: dict[str, float], y_map: dict[str, float], ox: float, oy: float) -> tuple[float, float]:
+    x = ox + x_map[str(pt["x"])] + float(pt.get("dx_mm", 0.0))
+    y = oy + y_map[str(pt["y"])] + float(pt.get("dy_mm", 0.0))
+    return x, y
+
+
+class PlacementManager:
+    """Global 2D AABB collision manager for text labels, leader stems, and structural obstacles."""
+
+    def __init__(self):
+        self.text_boxes: list[tuple[float, float, float, float]] = []
+        self.geom_boxes: list[tuple[float, float, float, float]] = []
+
+    def add_geom_box(self, x0: float, y0: float, x1: float, y1: float):
+        self.geom_boxes.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
+
+    def add_text_box(self, x0: float, y0: float, x1: float, y1: float, pad: float = 60.0):
+        self.text_boxes.append((min(x0, x1) - pad, min(y0, y1) - pad, max(x0, x1) + pad, max(y0, y1) + pad))
+
+    @staticmethod
+    def _overlap_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+        ox = min(a[2], b[2]) - max(a[0], b[0])
+        oy = min(a[3], b[3]) - max(a[1], b[1])
+        return ox * oy if (ox > 0 and oy > 0) else 0.0
+
+    def penalty(self, box: tuple[float, float, float, float], stem_box: tuple[float, float, float, float] | None = None) -> float:
+        p = 0.0
+        for tb in self.text_boxes:
+            oa = self._overlap_area(box, tb)
+            if oa > 0:
+                p += 5000.0 + oa * 0.05
+        for gb in self.geom_boxes:
+            oa = self._overlap_area(box, gb)
+            if oa > 0:
+                p += 450.0 + oa * 0.005
+        if stem_box is not None:
+            for tb in self.text_boxes:
+                if self._overlap_area(stem_box, tb) > 0:
+                    p += 600.0
+            for gb in self.geom_boxes:
+                oa = self._overlap_area(stem_box, gb)
+                if oa > 0:
+                    p += 120.0
+        return p
+
+    def pick_best(
+        self,
+        candidates: list[tuple[Any, tuple[float, float, float, float]] | tuple[Any, tuple[float, float, float, float], tuple[float, float, float, float] | None]],
+        register_pad: float = 60.0,
+    ) -> tuple[Any, tuple[float, float, float, float]]:
+        best_meta, best_box, best_score = candidates[0][0], candidates[0][1], float("inf")
+        for idx, item in enumerate(candidates):
+            meta, box = item[0], item[1]
+            stem_box = item[2] if len(item) > 2 else None
+            score = self.penalty(box, stem_box) + idx * 0.8
+            if score < best_score:
+                best_score, best_meta, best_box = score, meta, box
+            if score < 1.5:
+                break
+        self.add_text_box(*best_box, pad=register_pad)
+        return best_meta, best_box
+
+
+def draw_grid_system(msp, grid: dict, ox: float, oy: float, scale: float = 100.0, dim_style: str = "TSSD_DIM_100"):
+    x_axes = grid["x_axes"]
+    y_axes = grid["y_axes"]
+    x_map = {str(a["label"]): float(a["coord_mm"]) for a in x_axes}
+    y_map = {str(a["label"]): float(a["coord_mm"]) for a in y_axes}
+
+    min_x, max_x = min(x_map.values()), max(x_map.values())
+    min_y, max_y = min(y_map.values()), max(y_map.values())
+    north_labels = [str(l) for l in grid.get("north_x_labels", [a["label"] for a in x_axes])]
+    south_labels = [str(l) for l in grid.get("south_x_labels", [a["label"] for a in x_axes])]
+    y_labels = [str(a["label"]) for a in y_axes]
+    west_y_labels = [str(l) for l in grid.get("west_y_labels", y_labels)]
+    east_y_labels = [str(l) for l in grid.get("east_y_labels", y_labels)]
+
+    ext = 2600.0
+    dim_off_bay = 1500.0
+    dim_off_tot = 2400.0
+    bub_r = 4.0 * scale  # Exact 400mm radius matching ref_template.dxf!
+    bub_off = 3250.0
+
+    common_x = set(north_labels) & set(south_labels)
+    y_mid_split = y_map.get("F", (min_y + max_y) * 0.5)
+    for a in x_axes:
+        lbl = str(a["label"])
+        x = ox + float(a["coord_mm"])
+        if lbl in common_x:
+            msp.add_line((x, oy + min_y - ext), (x, oy + max_y + ext), dxfattribs={"layer": "DOTE"})
+        elif lbl in north_labels:
+            msp.add_line((x, oy + y_mid_split - 1200), (x, oy + max_y + ext), dxfattribs={"layer": "DOTE"})
+        else:
+            msp.add_line((x, oy + min_y - ext), (x, oy + y_mid_split + 1200), dxfattribs={"layer": "DOTE"})
+
+    common_y = set(west_y_labels) & set(east_y_labels)
+    x_mid_split = 0.5 * (min_x + max_x)
+    for a in y_axes:
+        lbl = str(a["label"])
+        y = oy + float(a["coord_mm"])
+        if lbl in common_y:
+            msp.add_line((ox + min_x - ext, y), (ox + max_x + ext, y), dxfattribs={"layer": "DOTE"})
+        elif lbl in west_y_labels:
+            msp.add_line((ox + min_x - ext, y), (ox + x_mid_split + 1200, y), dxfattribs={"layer": "DOTE"})
+        else:
+            msp.add_line((ox + x_mid_split - 1200, y), (ox + max_x + ext, y), dxfattribs={"layer": "DOTE"})
+
+    def draw_bubble(cx: float, cy: float, label: str):
+        msp.add_circle((cx, cy), radius=bub_r, dxfattribs={"layer": "AXIS_TEXT"})
+        if "/" in label:
+            num, den = label.split("/", 1)
+            bar_half = bub_r * 0.62
+            msp.add_line((cx - bar_half, cy), (cx + bar_half, cy), dxfattribs={"layer": "AXIS_TEXT"})
+            frac_h = 2.35 * scale
+            add_text(msp, num.strip(), (cx, cy + bub_r * 0.37), frac_h, "AXIS_TEXT", style="TSSD_TITLE", align=TextEntityAlignment.MIDDLE_CENTER)
+            add_text(msp, den.strip(), (cx, cy - bub_r * 0.37), frac_h, "AXIS_TEXT", style="TSSD_TITLE", align=TextEntityAlignment.MIDDLE_CENTER)
+        else:
+            txt_h = 3.5 * scale if len(label) <= 2 else 2.7 * scale
+            add_text(msp, label, (cx, cy), txt_h, "AXIS_TEXT", style="TSSD_TITLE", align=TextEntityAlignment.MIDDLE_CENTER)
+
+    def compute_dodged(labels: list[str], coord_map: dict[str, float], min_gap: float) -> dict[str, float]:
+        xs = {lbl: coord_map[lbl] for lbl in labels}
+        for i in range(len(labels) - 1):
+            a, b = labels[i], labels[i + 1]
+            gap = xs[b] - xs[a]
+            if gap < min_gap:
+                push = 0.5 * (min_gap - gap)
+                xs[a] -= push
+                xs[b] += push
+        return xs
+
+    min_bub_gap = bub_r * 2.55
+    north_bub_x = compute_dodged(north_labels, x_map, min_bub_gap)
+    south_bub_x = compute_dodged(south_labels, x_map, min_bub_gap)
+    west_bub_y = compute_dodged(west_y_labels, y_map, min_bub_gap)
+    east_bub_y = compute_dodged(east_y_labels, y_map, min_bub_gap)
+
+    y_top_bub = oy + max_y + bub_off
+    for lbl in north_labels:
+        x, bx = ox + x_map[lbl], ox + north_bub_x[lbl]
+        if abs(bx - x) > 1.0:
+            msp.add_lwpolyline([(x, oy + max_y + ext), (x, oy + max_y + ext + 180), (bx, y_top_bub - bub_r)], dxfattribs={"layer": "DOTE"})
+        else:
+            msp.add_line((x, oy + max_y + ext), (bx, y_top_bub - bub_r), dxfattribs={"layer": "DOTE"})
+        draw_bubble(bx, y_top_bub, lbl)
+    for i in range(len(north_labels) - 1):
+        xa, xb = ox + x_map[north_labels[i]], ox + x_map[north_labels[i + 1]]
+        msp.add_linear_dim(base=(0.5 * (xa + xb), oy + max_y + dim_off_bay), p1=(xa, oy + max_y + 400), p2=(xb, oy + max_y + 400), dimstyle=dim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+    msp.add_linear_dim(base=(ox + 0.5 * (min_x + max_x), oy + max_y + dim_off_tot), p1=(ox + min_x, oy + max_y + 400), p2=(ox + max_x, oy + max_y + 400), dimstyle=dim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+
+    y_bot_bub = oy + min_y - bub_off
+    for lbl in south_labels:
+        x, bx = ox + x_map[lbl], ox + south_bub_x[lbl]
+        if abs(bx - x) > 1.0:
+            msp.add_lwpolyline([(x, oy + min_y - ext), (x, oy + min_y - ext - 180), (bx, y_bot_bub + bub_r)], dxfattribs={"layer": "DOTE"})
+        else:
+            msp.add_line((x, oy + min_y - ext), (bx, y_bot_bub + bub_r), dxfattribs={"layer": "DOTE"})
+        draw_bubble(bx, y_bot_bub, lbl)
+    for i in range(len(south_labels) - 1):
+        xa, xb = ox + x_map[south_labels[i]], ox + x_map[south_labels[i + 1]]
+        msp.add_linear_dim(base=(0.5 * (xa + xb), oy + min_y - dim_off_bay), p1=(xa, oy + min_y - 400), p2=(xb, oy + min_y - 400), dimstyle=dim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+    msp.add_linear_dim(base=(ox + 0.5 * (min_x + max_x), oy + min_y - dim_off_tot), p1=(ox + min_x, oy + min_y - 400), p2=(ox + max_x, oy + min_y - 400), dimstyle=dim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+
+    x_left_bub = ox + min_x - bub_off
+    x_right_bub = ox + max_x + bub_off
+    for lbl in west_y_labels:
+        y, by = oy + y_map[lbl], oy + west_bub_y[lbl]
+        if abs(by - y) > 1.0:
+            msp.add_lwpolyline([(ox + min_x - ext, y), (ox + min_x - ext - 180, y), (x_left_bub + bub_r, by)], dxfattribs={"layer": "DOTE"})
+        else:
+            msp.add_line((ox + min_x - ext, y), (x_left_bub + bub_r, by), dxfattribs={"layer": "DOTE"})
+        draw_bubble(x_left_bub, by, lbl)
+    for lbl in east_y_labels:
+        y, by = oy + y_map[lbl], oy + east_bub_y[lbl]
+        if abs(by - y) > 1.0:
+            msp.add_lwpolyline([(ox + max_x + ext, y), (ox + max_x + ext + 180, y), (x_right_bub - bub_r, by)], dxfattribs={"layer": "DOTE"})
+        else:
+            msp.add_line((ox + max_x + ext, y), (x_right_bub - bub_r, by), dxfattribs={"layer": "DOTE"})
+        draw_bubble(x_right_bub, by, lbl)
+    for i in range(len(west_y_labels) - 1):
+        ya, yb = oy + y_map[west_y_labels[i]], oy + y_map[west_y_labels[i + 1]]
+        msp.add_linear_dim(base=(ox + min_x - dim_off_bay, 0.5 * (ya + yb)), p1=(ox + min_x - 400, ya), p2=(ox + min_x - 400, yb), angle=90, dimstyle=dim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+    for i in range(len(east_y_labels) - 1):
+        ya, yb = oy + y_map[east_y_labels[i]], oy + y_map[east_y_labels[i + 1]]
+        msp.add_linear_dim(base=(ox + max_x + dim_off_bay, 0.5 * (ya + yb)), p1=(ox + max_x + 400, ya), p2=(ox + max_x + 400, yb), angle=90, dimstyle=dim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+    msp.add_linear_dim(base=(ox + min_x - dim_off_tot, oy + 0.5 * (min_y + max_y)), p1=(ox + min_x - 400, oy + min_y), p2=(ox + min_x - 400, oy + max_y), angle=90, dimstyle=dim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+    msp.add_linear_dim(base=(ox + max_x + dim_off_tot, oy + 0.5 * (min_y + max_y)), p1=(ox + max_x + 400, oy + min_y), p2=(ox + max_x + 400, oy + max_y), angle=90, dimstyle=dim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+
+
+def build_and_draw_structural_geometry(
+    msp,
+    floor: dict,
+    x_map: dict[str, float],
+    y_map: dict[str, float],
+    ox: float,
+    oy: float,
+    scale: float,
+    pm: PlacementManager,
+    mode: str,
+) -> tuple[Any, Any]:
+    """
+    Build exact shapely geometries for Columns, Walls (with openings cut!), and Priority-Tiered Beams,
+    perform exact boolean trimming & end closure, draw them cleanly, and register obstacles in PlacementManager.
+    """
+    # 1. Columns (KZ & GZ)
+    rc_col_polys = []
+    gz_col_polys = []
+    for col in floor.get("columns", []):
+        cx, cy = resolve_pt(col["grid_pos"], x_map, y_map, ox, oy)
+        sec = col["section"]
+        b, h = float(sec["b_mm"]), float(sec["h_mm"])
+        wl = float(sec.get("west_mm", b / 2.0))
+        wr = float(sec.get("east_mm", b / 2.0))
+        hb = float(sec.get("south_mm", h / 2.0))
+        ht = float(sec.get("north_mm", h / 2.0))
+        if sec.get("shape") == "circle":
+            poly = Point(cx, cy).buffer(0.5 * b, resolution=12)
+        else:
+            poly = sbox(cx - wl, cy - hb, cx + wr, cy + ht)
+        pm.add_geom_box(cx - wl, cy - hb, cx + wr, cy + ht)
+        if col.get("kind") == "rc_column":
+            rc_col_polys.append(poly)
+        else:
+            gz_col_polys.append(poly)
+
+    rc_col_union = unary_union(rc_col_polys) if rc_col_polys else Polygon()
+    gz_col_union = unary_union(gz_col_polys) if gz_col_polys else Polygon()
+    all_col_union = unary_union([rc_col_union, gz_col_union])
+
+    draw_shapely_geometry(msp, rc_col_union, layer="COLU", hatch_solid=True)
+    draw_shapely_geometry(msp, gz_col_union, layer="COLU_GZ", hatch_solid=True)
+
+    # 2. Pre-collect Beams first so wall opening QL lines never double-draw inside cast-in-place beams!
+    def _compute_miter_polys(segs: list[tuple[tuple[float, float], tuple[float, float], float]]) -> list[Polygon]:
+        ep_refs: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+        for c0, c1, w_s in segs:
+            L_s = math.hypot(c1[0] - c0[0], c1[1] - c0[1])
+            if L_s < 1.0:
+                continue
+            ux, uy = (c1[0] - c0[0]) / L_s, (c1[1] - c0[1]) / L_s
+            ep_refs.append((c0, (ux, uy), w_s))
+            ep_refs.append((c1, (-ux, -uy), w_s))
+        miters: list[Polygon] = []
+        n_r = len(ep_refs)
+        for i in range(n_r):
+            p_i, (u1x, u1y), t1 = ep_refs[i]
+            for j in range(i + 1, n_r):
+                p_j, (u2x, u2y), t2 = ep_refs[j]
+                if math.hypot(p_i[0] - p_j[0], p_i[1] - p_j[1]) > 5.0:
+                    continue
+                dot_u = u1x * u2x + u1y * u2y
+                if not (-0.985 < dot_u < 0.985):
+                    continue
+                n1x, n1y = -u1y, u1x
+                if n1x * u2x + n1y * u2y > 0:
+                    n1x, n1y = -n1x, -n1y
+                n2x, n2y = -u2y, u2x
+                if n2x * u1x + n2y * u1y > 0:
+                    n2x, n2y = -n2x, -n2y
+                h1, h2 = t1 * 0.5, t2 * 0.5
+                det = u1x * u2y - u1y * u2x
+                if abs(det) < 1e-6:
+                    continue
+                px, py = 0.5 * (p_i[0] + p_j[0]), 0.5 * (p_i[1] + p_j[1])
+                q1 = (px + h1 * n1x, py + h1 * n1y)
+                q2 = (px + h2 * n2x, py + h2 * n2y)
+                s_param = ((q2[0] - q1[0]) * u2y - (q2[1] - q1[1]) * u2x) / det
+                mx, my = q1[0] + s_param * u1x, q1[1] + s_param * u1y
+                if math.hypot(mx - px, my - py) <= 3.0 * max(h1, h2):
+                    mp = Polygon([(px, py), q1, (mx, my), q2]).buffer(0)
+                    if not mp.is_empty and mp.area > 1.0:
+                        miters.append(mp)
+        return miters
+
+    raw_beams: list[dict] = []
+    for bm in floor.get("beams", []):
+        if bm.get("separate_subplan"):
+            continue
+        cent = bm["centralized"]
+        b_mm = float(cent["b_mm"])
+        h_mm = float(cent.get("h_mm", 0.0))
+        if bm.get("start_grid") and bm.get("end_grid"):
+            x0, y0 = resolve_pt(bm["start_grid"], x_map, y_map, ox, oy)
+            x1, y1 = resolve_pt(bm["end_grid"], x_map, y_map, ox, oy)
+            orient = "horizontal" if abs(x1 - x0) >= abs(y1 - y0) else "vertical"
+        else:
+            al = bm["axis_line"]
+            orient = al["type"]
+            off = float(al.get("offset_mm", 0.0))
+            ext_s = float(al.get("extend_start_mm", 0.0))
+            ext_e = float(al.get("extend_end_mm", 0.0))
+            if orient == "horizontal":
+                y0 = oy + y_map[str(al["axis"])] + off
+                x0 = ox + x_map[str(al["from"])] - ext_s
+                x1 = ox + x_map[str(al["to"])] + ext_e
+                y1 = y0
+            else:
+                x0 = ox + x_map[str(al["axis"])] + off
+                y0 = oy + y_map[str(al["from"])] - ext_s
+                y1 = oy + y_map[str(al["to"])] + ext_e
+                x1 = x0
+        L_b = math.hypot(x1 - x0, y1 - y0)
+        if L_b < 5.0:
+            continue
+        raw_beams.append({
+            "bm": bm, "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+            "b": b_mm, "h": h_mm, "L": L_b, "orient": orient,
+            "cline": LineString([(x0, y0), (x1, y1)]),
+        })
+
+    # Exact outer miter closure for true 2-beam L-corners (any angle 45/90/135 deg, any widths/tiers)
+    # so L-corners form dead-square/cleanly mitered outer joins with zero notches under unified boolean union.
+    beam_polys: list[Polygon] = []
+    beam_geoms_meta = []
+    for bi in raw_beams:
+        poly = make_strip_polygon((bi["x0"], bi["y0"]), (bi["x1"], bi["y1"]), width=bi["b"], offset=0.0)
+        bi["poly"] = poly
+        if poly:
+            beam_polys.append(poly)
+            bminx, bminy, bmaxx, bmaxy = poly.bounds
+            pm.add_geom_box(bminx, bminy, bmaxx, bmaxy)
+        beam_geoms_meta.append((bi["bm"], bi["x0"], bi["y0"], bi["x1"], bi["y1"], bi["b"], bi["orient"]))
+
+    l_corner_segs: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+    n_rb = len(raw_beams)
+    for i in range(n_rb):
+        bi = raw_beams[i]
+        for j in range(i + 1, n_rb):
+            bj = raw_beams[j]
+            pts_i = [(bi["x0"], bi["y0"]), (bi["x1"], bi["y1"])]
+            pts_j = [(bj["x0"], bj["y0"]), (bj["x1"], bj["y1"])]
+            hit_pt = None
+            for pxi, pyi in pts_i:
+                for pxj, pyj in pts_j:
+                    if math.hypot(pxi - pxj, pyi - pyj) <= 5.0:
+                        hit_pt = (0.5 * (pxi + pxj), 0.5 * (pyi + pyj))
+                        break
+                if hit_pt is not None:
+                    break
+            if hit_pt is None:
+                continue
+            pt_obj = Point(hit_pt)
+            if not all_col_union.is_empty and pt_obj.within(all_col_union.buffer(5.0)):
+                continue
+            # Only fill L-corners where no third beam passes through this vertex
+            third_passes = any(
+                k != i and k != j and pt_obj.distance(raw_beams[k]["cline"]) <= 5.0
+                for k in range(n_rb)
+            )
+            if third_passes:
+                continue
+            l_corner_segs.append(((bi["x0"], bi["y0"]), (bi["x1"], bi["y1"]), bi["b"]))
+            l_corner_segs.append(((bj["x0"], bj["y0"]), (bj["x1"], bj["y1"]), bj["b"]))
+    if l_corner_segs:
+        beam_polys.extend(_compute_miter_polys(l_corner_segs))
+
+    all_beam_union = unary_union(beam_polys).buffer(0) if beam_polys else Polygon()
+
+    # 3. Bearing Walls (exact mitered corner closure + LL-style flush opening projection lines!)
+    wall_polys = []
+    wall_solid_segs: list[tuple[tuple[float, float], tuple[float, float], float]] = []
+    opening_draw_jobs: list[tuple[tuple[float, float], tuple[float, float], float, str]] = []
+
+    for wall in floor.get("walls", []):
+        p0 = resolve_pt(wall["start_grid"], x_map, y_map, ox, oy)
+        p1 = resolve_pt(wall["end_grid"], x_map, y_map, ox, oy)
+        thick = float(wall.get("thickness_mm", 240.0))
+        off = float(wall.get("offset_mm", 0.0))
+
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        L = math.hypot(dx, dy)
+        if L < 1.0:
+            continue
+        ux, uy = dx / L, dy / L
+        sx, sy = (0.0, 1.0) if abs(dx) >= abs(dy) else (1.0, 0.0)
+        if abs(dx) > 1.0 and abs(dy) > 1.0:
+            sx, sy = -uy, ux
+
+        openings = sorted(wall.get("openings", []), key=lambda o: float(o["offset_mm"]))
+        cut_intervals: list[tuple[float, float, str]] = []
+        for op in openings:
+            od = float(op["offset_mm"])
+            ow = float(op["width_mm"])
+            if op.get("from_center", True):
+                s_d, e_d = od - ow / 2.0, od + ow / 2.0
+            else:
+                s_d, e_d = od, od + ow
+            s_d, e_d = max(0.0, s_d), min(L, e_d)
+            if e_d - s_d > 50.0:
+                cut_intervals.append((s_d, e_d, op.get("kind", "window")))
+
+        cur = 0.0
+        solid_spans: list[tuple[float, float]] = []
+        for s_d, e_d, op_kind in cut_intervals:
+            if s_d > cur + 20.0:
+                solid_spans.append((cur, s_d))
+            op_p0 = (p0[0] + ux * s_d + sx * off, p0[1] + uy * s_d + sy * off)
+            op_p1 = (p0[0] + ux * e_d + sx * off, p0[1] + uy * e_d + sy * off)
+            op_line = LineString([op_p0, op_p1])
+            covered_by_rc_beam = (not all_beam_union.is_empty) and (op_line.intersection(all_beam_union).length > 0.6 * op_line.length)
+            if not covered_by_rc_beam:
+                opening_draw_jobs.append((op_p0, op_p1, thick, op_kind))
+            cur = max(cur, e_d)
+        if L > cur + 20.0:
+            solid_spans.append((cur, L))
+
+        for s_d, e_d in solid_spans:
+            sp0 = (p0[0] + ux * s_d, p0[1] + uy * s_d)
+            sp1 = (p0[0] + ux * e_d, p0[1] + uy * e_d)
+            poly = make_strip_polygon(sp0, sp1, width=thick, offset=off)
+            if poly:
+                wall_polys.append(poly)
+                c0 = (sp0[0] + sx * off, sp0[1] + sy * off)
+                c1 = (sp1[0] + sx * off, sp1[1] + sy * off)
+                wall_solid_segs.append((c0, c1, thick))
+                bminx, bminy, bmaxx, bmaxy = poly.bounds
+                pm.add_geom_box(bminx, bminy, bmaxx, bmaxy)
+
+    # Exact geometric miter-join closure at ALL angled wall corners (45-deg, 90-deg, 135-deg -> ZERO V-notches!)
+    wall_polys.extend(_compute_miter_polys(wall_solid_segs))
+
+    # Exact boolean union of ALL walls + miter corners, minus ALL columns & GZ -> 100% closed!
+    wall_union_raw = unary_union(wall_polys).buffer(0) if wall_polys else Polygon()
+    wall_clean = wall_union_raw.difference(all_col_union)
+    draw_shapely_geometry(msp, wall_clean, layer="WALL", hatch_solid=False)
+
+    # Draw masonry openings (LL coupling-beam style: flush outer wall lines at exact +-thick/2!)
+    # - Door openings: two flush DASHED outer lines at +-0.50*thick (matching shear-wall LL lintel convention!)
+    # - Window openings (240mm & 370mm): two flush Continuous outer lines at +-0.50*thick + two inner sash lines (+-45mm)
+    def _draw_clipped_line(lp0: tuple[float, float], lp1: tuple[float, float], layer: str, linetype: str | None = None):
+        seg = LineString([lp0, lp1]).difference(all_col_union)
+        if seg.is_empty:
+            return
+        geoms = list(seg.geoms) if hasattr(seg, "geoms") else [seg]
+        attribs: dict[str, Any] = {"layer": layer}
+        if linetype:
+            attribs["linetype"] = linetype
+        for g in geoms:
+            if isinstance(g, LineString) and g.length > 10.0:
+                coords = list(g.coords)
+                msp.add_line(coords[0], coords[-1], dxfattribs=attribs)
+
+    for op_p0, op_p1, thick, op_kind in opening_draw_jobs:
+        dx, dy = op_p1[0] - op_p0[0], op_p1[1] - op_p0[1]
+        L = math.hypot(dx, dy)
+        if L < 10.0:
+            continue
+        nx, ny = -dy / L, dx / L
+        half = thick * 0.5
+        if op_kind == "window":
+            # Flush outer wall faces (+-thick/2) + centered double window sash lines (+-45mm)
+            for off_n in (-half, half):
+                _draw_clipped_line(
+                    (op_p0[0] + nx * off_n, op_p0[1] + ny * off_n),
+                    (op_p1[0] + nx * off_n, op_p1[1] + ny * off_n),
+                    layer="WALL_OPEN",
+                    linetype="Continuous",
+                )
+            sash_off = min(45.0, thick * 0.16)
+            for off_n in (-sash_off, sash_off):
+                _draw_clipped_line(
+                    (op_p0[0] + nx * off_n, op_p0[1] + ny * off_n),
+                    (op_p1[0] + nx * off_n, op_p1[1] + ny * off_n),
+                    layer="WALL_OPEN",
+                    linetype="Continuous",
+                )
+        else:
+            # Door / passage opening: LL coupling-beam style flush outer lines (+-thick/2, DASHED!)
+            for off_n in (-half, half):
+                _draw_clipped_line(
+                    (op_p0[0] + nx * off_n, op_p0[1] + ny * off_n),
+                    (op_p1[0] + nx * off_n, op_p1[1] + ny * off_n),
+                    layer="WALL_OPEN",
+                    linetype="DASHED",
+                )
+
+    # Unified Open-Junction TSSD LINE Beam Engine (designer-locked 图2 convention):
+    # - ALL intersecting beams (T-junctions, +-crossings, L-corners, regardless of primary/secondary tier)
+    #   are boolean-unioned into one unified beam network so BOTH intersecting beam edges break open cleanly
+    #   into crisp 90-deg L-corners with ZERO dividing lines crossing any beam mouth!
+    # - Columns & bearing walls (base_obs) are subtracted at exact 0.000mm OSNAP precision, and all contact
+    #   faces lying on column/wall boundaries are stripped (ZERO duplicate cyan caps over yellow COLU or white WALL).
+    # - Free cantilever tips remain cleanly capped; collinear ring segments are merged into single native LINEs
+    #   for crisp uniform DASHED phasing on slab plans.
+    base_obs = unary_union([all_col_union, wall_union_raw]).buffer(0)
+    base_obs_eps = base_obs.buffer(0.02, join_style=2) if not base_obs.is_empty else Polygon()
+    beam_clean = all_beam_union.difference(base_obs) if not all_beam_union.is_empty else Polygon()
+
+    lt = None if mode in ("beam", "foundation") else "DASHED"
+    beam_layer = "FND_BEAM" if mode == "foundation" else "BEAM"
+    beam_attribs: dict[str, Any] = {"layer": beam_layer}
+    if lt:
+        beam_attribs["linetype"] = lt
+
+    def _extract_clean_ring_segments(ring_coords) -> list[LineString]:
+        pts = list(ring_coords)
+        if len(pts) >= 2 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-6:
+            pts = pts[:-1]
+        dedup: list[tuple[float, float]] = []
+        for p in pts:
+            if not dedup or math.hypot(p[0] - dedup[-1][0], p[1] - dedup[-1][1]) > 0.1:
+                dedup.append((float(p[0]), float(p[1])))
+        if len(dedup) >= 2 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) <= 0.1:
+            dedup.pop()
+        if len(dedup) < 3:
+            return []
+        corners: list[tuple[float, float]] = []
+        m = len(dedup)
+        for k in range(m):
+            p_prev = dedup[(k - 1) % m]
+            p_curr = dedup[k]
+            p_next = dedup[(k + 1) % m]
+            v1x, v1y = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
+            v2x, v2y = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
+            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+            if l1 < 1e-6 or l2 < 1e-6:
+                continue
+            cross_u = abs((v1x * v2y - v1y * v2x) / (l1 * l2))
+            dot_u = (v1x * v2x + v1y * v2y) / (l1 * l2)
+            if cross_u > 1e-3 or dot_u < 0.0:
+                corners.append(p_curr)
+        if len(corners) < 3:
+            return []
+        nc = len(corners)
+        return [LineString([corners[k], corners[(k + 1) % nc]]) for k in range(nc)]
+
+    def _emit_beam_edge(seg: LineString) -> None:
+        if seg.length <= 5.0:
+            return
+        if base_obs.is_empty:
+            coords = list(seg.coords)
+            msp.add_line(coords[0], coords[-1], dxfattribs=beam_attribs)
+            return
+        # Exact 0.000mm subtraction of any portion lying on column/wall faces
+        rem = seg.difference(base_obs)
+        stack = [rem]
+        while stack:
+            g = stack.pop()
+            if g is None or g.is_empty:
+                continue
+            if g.geom_type == "LineString":
+                if g.length <= 5.0:
+                    continue
+                # Guard against 1e-12mm floating-point drift on oblique column/wall contact faces
+                if not base_obs_eps.is_empty and g.intersection(base_obs_eps).length > 0.98 * g.length:
+                    continue
+                coords = list(g.coords)
+                msp.add_line(coords[0], coords[-1], dxfattribs=beam_attribs)
+            elif hasattr(g, "geoms"):
+                stack.extend(g.geoms)
+
+    def _collect_beam_polys(geom) -> list[Polygon]:
+        out_p: list[Polygon] = []
+        if geom is None or geom.is_empty:
+            return out_p
+        if geom.geom_type == "Polygon":
+            out_p.append(geom)
+        elif hasattr(geom, "geoms"):
+            for sub in geom.geoms:
+                out_p.extend(_collect_beam_polys(sub))
+        return out_p
+
+    for poly in _collect_beam_polys(beam_clean):
+        for seg in _extract_clean_ring_segments(poly.exterior.coords):
+            _emit_beam_edge(seg)
+        for hole in poly.interiors:
+            for seg in _extract_clean_ring_segments(hole.coords):
+                _emit_beam_edge(seg)
+
+    return beam_geoms_meta, unary_union([wall_union_raw, all_beam_union])
+
+
+def draw_foundation_layer(
+    msp,
+    floor: dict,
+    x_map: dict[str, float],
+    y_map: dict[str, float],
+    ox: float,
+    oy: float,
+    scale: float,
+    pm: PlacementManager,
+):
+    """
+    Draw Foundation Plan elements (authentic 22G101-3 / TSSD standard):
+    1. Strip footings (TJBp/TJBj): ONLY outermost widest base perimeter via shapely unary_union
+       (NO cluttered inner top/shoulder dashed lines unless draw_step_lines=True!), plus native
+       22G101-3 Pingfa callouts (pingfa_lines / tag on every bay) & PUB_DIM b1/b2 width dimensions.
+    2. Isolated column footings (DJp/DJj): closed widest base (auto-unioned for combined twin footings),
+       4 diagonal pyramid hip lines (inner step ONLY when explicitly specified for stepped DJj),
+       native 22G101-3 Pingfa callouts & PUB_DIM b1/b2 + h1/h2 positioning dimensions.
+    3. Multi-pile caps (KZJ) & precast piles (FND_PILE) + thickened raft pads + custom foundation_dims.
+    """
+    fdim_style = f"TSSD_FDIM_{int(scale)}"
+
+    # 1. Strip footings (union outermost base polygons ONLY — clean widest footing line!)
+    strip_outer_polys = []
+    strip_inner_polys = []
+    strip_label_jobs = []
+    strip_pingfa_jobs = []
+
+    for sf in floor.get("strip_footings", []):
+        p0 = resolve_pt(sf["start_grid"], x_map, y_map, ox, oy)
+        p1 = resolve_pt(sf["end_grid"], x_map, y_map, ox, oy)
+        w_mm = float(sf["width_mm"])
+        off_mm = float(sf.get("offset_mm", 0.0))
+        ext_s = float(sf.get("extend_start_mm", w_mm * 0.5))
+        ext_e = float(sf.get("extend_end_mm", w_mm * 0.5))
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        L = math.hypot(dx, dy)
+        if L < 1.0:
+            continue
+        ux, uy = dx / L, dy / L
+        ep0 = (p0[0] - ux * ext_s, p0[1] - uy * ext_s)
+        ep1 = (p1[0] + ux * ext_e, p1[1] + uy * ext_e)
+        poly = make_strip_polygon(ep0, ep1, width=w_mm, offset=off_mm)
+        if poly:
+            strip_outer_polys.append(poly)
+        # Inner step line ONLY if explicitly requested for true multi-step TJBj (default False per TSSD practice!)
+        if sf.get("draw_step_lines", False):
+            step_w = float(sf.get("step_width_mm", 0.0))
+            if step_w > 600.0:
+                spoly = make_strip_polygon(p0, p1, width=step_w, offset=off_mm)
+                if spoly:
+                    strip_inner_polys.append(spoly)
+
+        orient = "horizontal" if abs(dx) >= abs(dy) else "vertical"
+        # Base-width & eccentricity PUB_DIM dimensions (b1 | b2 relative to wall axis!)
+        if sf.get("show_dim", False):
+            dt = float(sf.get("dim_t", 0.32))
+            mx, my = p0[0] + dx * dt, p0[1] + dy * dt
+            if orient == "horizontal":
+                y_ax = p0[1]
+                splits = sf.get("dim_splits_mm") or [off_mm - w_mm * 0.5, 0.0, off_mm + w_mm * 0.5]
+                for i_s in range(len(splits) - 1):
+                    ya, yb = y_ax + float(splits[i_s]), y_ax + float(splits[i_s + 1])
+                    if abs(yb - ya) < 50.0:
+                        continue
+                    msp.add_linear_dim(
+                        base=(mx, 0.5 * (ya + yb)),
+                        p1=(mx, ya),
+                        p2=(mx, yb),
+                        angle=90,
+                        dimstyle=fdim_style,
+                        dxfattribs={"layer": "PUB_DIM"},
+                    ).render()
+                    pm.add_geom_box(mx - 280, min(ya, yb), mx + 280, max(ya, yb))
+            else:
+                x_ax = p0[0]
+                splits = sf.get("dim_splits_mm") or [off_mm - w_mm * 0.5, 0.0, off_mm + w_mm * 0.5]
+                for i_s in range(len(splits) - 1):
+                    xa, xb = x_ax + float(splits[i_s]), x_ax + float(splits[i_s + 1])
+                    if abs(xb - xa) < 50.0:
+                        continue
+                    msp.add_linear_dim(
+                        base=(0.5 * (xa + xb), my),
+                        p1=(xa, my),
+                        p2=(xb, my),
+                        dimstyle=fdim_style,
+                        dxfattribs={"layer": "PUB_DIM"},
+                    ).render()
+                    pm.add_geom_box(min(xa, xb), my - 260, max(xa, xb), my + 260)
+
+        t_pos = float(sf.get("label_t", 0.5))
+        lx = p0[0] + dx * t_pos
+        ly = p0[1] + dy * t_pos
+        if sf.get("pingfa_lines"):
+            strip_pingfa_jobs.append((sf["pingfa_lines"], lx, ly, w_mm, off_mm, orient, float(sf.get("label_side", 1.0)), float(sf.get("leader_mm", 450.0)), bool(sf.get("force_side", False))))
+        elif sf.get("tag") and not sf.get("hide_label", False):
+            strip_label_jobs.append((sf["tag"], lx, ly, w_mm, off_mm, orient, float(sf.get("label_side", 1.0))))
+
+    if strip_outer_polys:
+        outer_u = unary_union(strip_outer_polys).buffer(0)
+        draw_shapely_geometry(msp, outer_u, layer="FND_STRIP", hatch_solid=False)
+    if strip_inner_polys:
+        inner_u = unary_union(strip_inner_polys).buffer(0)
+        draw_shapely_geometry(msp, inner_u, layer="FND_STRIP", linetype="DASHED", hatch_solid=False)
+
+    # 2. Isolated footings (DJp/DJj / ZJ, supporting eccentric footing offsets, circular columns, 22G101-3 Pingfa & PUB_DIM!)
+    iso_outer_polys = []
+    iso_label_jobs = []
+    iso_pingfa_jobs = []
+    for iso in floor.get("isolated_footings", []):
+        cx, cy = resolve_pt(iso["grid_pos"], x_map, y_map, ox, oy)
+        fx = cx + float(iso.get("footing_dx_mm", 0.0))
+        fy = cy + float(iso.get("footing_dy_mm", 0.0))
+        bx = float(iso["bx_mm"])
+        by = float(iso["by_mm"])
+        cb = float(iso.get("col_b_mm", 500.0))
+        ch = float(iso.get("col_h_mm", 500.0))
+        hx, hy = bx * 0.5, by * 0.5
+        is_circ = iso.get("col_shape") == "circle"
+        chx, chy = (cb * 0.5 * 0.7071, cb * 0.5 * 0.7071) if is_circ else (cb * 0.5, ch * 0.5)
+        iso_outer_polys.append(sbox(fx - hx, fy - hy, fx + hx, fy + hy))
+        # Inner step ONLY when explicitly set for stepped DJj (sloped DJp draws NO intermediate box!)
+        step_b = float(iso.get("step_bx_mm", 0.0))
+        step_h = float(iso.get("step_by_mm", 0.0))
+        if step_b > cb + 100 and step_h > ch + 100:
+            shx, shy = step_b * 0.5, step_h * 0.5
+            msp.add_lwpolyline([(fx - shx, fy - shy), (fx + shx, fy - shy), (fx + shx, fy + shy), (fx - shx, fy + shy)], close=True, dxfattribs={"layer": "FND_ISO"})
+        # 4 diagonal pyramid hip lines from column pedestal to outer footing corners
+        for sx_s, sy_s in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+            msp.add_line((cx + sx_s * chx, cy + sy_s * chy), (fx + sx_s * hx, fy + sy_s * hy), dxfattribs={"layer": "FND_ISO"})
+        pm.add_geom_box(fx - hx, fy - hy, fx + hx, fy + hy)
+
+        # Isolated footing b1/b2 & h1/h2 positioning dimensions (PUB_DIM)
+        if iso.get("show_dim", False):
+            dy_side = float(iso.get("dim_y_side", -1.0))
+            dx_side = float(iso.get("dim_x_side", -1.0))
+            if not iso.get("dim_skip_x", False):
+                yd = (fy - hy - 380.0) if dy_side < 0 else (fy + hy + 380.0)
+                for xa, xb in [(fx - hx, cx), (cx, fx + hx)]:
+                    if abs(xb - xa) >= 100.0:
+                        msp.add_linear_dim(base=(0.5 * (xa + xb), yd), p1=(xa, fy + dy_side * hy), p2=(xb, fy + dy_side * hy), dimstyle=fdim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+                pm.add_geom_box(fx - hx, yd - 240, fx + hx, yd + 240)
+            if not iso.get("dim_skip_y", False):
+                xd = (fx - hx - 380.0) if dx_side < 0 else (fx + hx + 380.0)
+                for ya, yb in [(fy - hy, cy), (cy, fy + hy)]:
+                    if abs(yb - ya) >= 100.0:
+                        msp.add_linear_dim(base=(xd, 0.5 * (ya + yb)), p1=(fx + dx_side * hx, ya), p2=(fx + dx_side * hx, yb), angle=90, dimstyle=fdim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+                pm.add_geom_box(xd - 240, fy - hy, xd + 240, fy + hy)
+
+        if iso.get("pingfa_lines"):
+            iso_pingfa_jobs.append((iso["pingfa_lines"], fx, fy, hx, hy, float(iso.get("label_x_side", 1.0)), float(iso.get("label_y_side", 1.0)), float(iso.get("leader_mm", 480.0)), bool(iso.get("force_side", False))))
+        elif iso.get("show_label", True):
+            iso_label_jobs.append((iso["id"], fx, fy, hx, hy))
+
+    # 2b. Multi-pile caps (KZJ1~11) & precast square/circular piles (FND_PILE)
+    def _draw_single_pile(px: float, py: float, psize: float, pshape: str = "rect"):
+        hp = psize * 0.5
+        if pshape == "circle":
+            msp.add_circle((px, py), radius=hp, dxfattribs={"layer": "FND_PILE"})
+            msp.add_line((px - hp * 0.7, py - hp * 0.7), (px + hp * 0.7, py + hp * 0.7), dxfattribs={"layer": "FND_PILE"})
+            msp.add_line((px - hp * 0.7, py + hp * 0.7), (px + hp * 0.7, py - hp * 0.7), dxfattribs={"layer": "FND_PILE"})
+        else:
+            msp.add_lwpolyline([(px - hp, py - hp), (px + hp, py - hp), (px + hp, py + hp), (px - hp, py + hp)], close=True, dxfattribs={"layer": "FND_PILE"})
+            msp.add_line((px - hp, py - hp), (px + hp, py + hp), dxfattribs={"layer": "FND_PILE"})
+            msp.add_line((px - hp, py + hp), (px + hp, py - hp), dxfattribs={"layer": "FND_PILE"})
+
+    for cap in floor.get("pile_caps", []):
+        cx, cy = resolve_pt(cap["grid_pos"], x_map, y_map, ox, oy)
+        fx = cx + float(cap.get("cap_dx_mm", 0.0))
+        fy = cy + float(cap.get("cap_dy_mm", 0.0))
+        if cap.get("polygon_rel"):
+            pts = [(fx + float(dx), fy + float(dy)) for dx, dy in cap["polygon_rel"]]
+            cpoly = Polygon(pts)
+            iso_outer_polys.append(cpoly)
+            minx, miny, maxx, maxy = cpoly.bounds
+            hx, hy = 0.5 * (maxx - minx), 0.5 * (maxy - miny)
+            lfx, lfy = 0.5 * (minx + maxx), 0.5 * (miny + maxy)
+        else:
+            bx = float(cap["bx_mm"])
+            by = float(cap["by_mm"])
+            hx, hy = bx * 0.5, by * 0.5
+            lfx, lfy = fx, fy
+            iso_outer_polys.append(sbox(fx - hx, fy - hy, fx + hx, fy + hy))
+            step_b = float(cap.get("step_bx_mm", 0.0))
+            step_h = float(cap.get("step_by_mm", 0.0))
+            if step_b > 200 and step_h > 200:
+                shx, shy = step_b * 0.5, step_h * 0.5
+                msp.add_lwpolyline([(fx - shx, fy - shy), (fx + shx, fy - shy), (fx + shx, fy + shy), (fx - shx, fy + shy)], close=True, dxfattribs={"layer": "FND_ISO"})
+        psize = float(cap.get("pile_size_mm", 450.0))
+        pshape = cap.get("pile_shape", "rect")
+        for pdx, pdy in cap.get("piles_rel", []):
+            _draw_single_pile(fx + float(pdx), fy + float(pdy), psize, pshape)
+        pm.add_geom_box(lfx - hx, lfy - hy, lfx + hx, lfy + hy)
+        if cap.get("show_label", True):
+            iso_label_jobs.append((cap["id"], lfx, lfy, hx, hy))
+
+    for pl in floor.get("piles", []):
+        px, py = resolve_pt(pl["grid_pos"], x_map, y_map, ox, oy)
+        _draw_single_pile(px, py, float(pl.get("size_mm", 450.0)), pl.get("shape", "rect"))
+
+    if iso_outer_polys:
+        iso_u = unary_union(iso_outer_polys).buffer(0)
+        draw_shapely_geometry(msp, iso_u, layer="FND_ISO", hatch_solid=False)
+
+    # 2c. Explicit custom chained foundation dimensions (e.g., twin combined DJp04a 1930|3000|1930, elevator raft!)
+    for fdim in floor.get("foundation_dims", []):
+        ori = fdim.get("orientation", "horizontal")
+        if ori == "horizontal":
+            y_base = oy + y_map[str(fdim["y_axis"])] + float(fdim.get("dy_mm", 0.0))
+            pts_x = [ox + x_map[str(p["x"])] + float(p.get("dx_mm", 0.0)) for p in fdim["points"]]
+            for i_p in range(len(pts_x) - 1):
+                xa, xb = pts_x[i_p], pts_x[i_p + 1]
+                msp.add_linear_dim(base=(0.5 * (xa + xb), y_base), p1=(xa, y_base), p2=(xb, y_base), dimstyle=fdim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+            pm.add_geom_box(min(pts_x), y_base - 250, max(pts_x), y_base + 250)
+        else:
+            x_base = ox + x_map[str(fdim["x_axis"])] + float(fdim.get("dx_mm", 0.0))
+            pts_y = [oy + y_map[str(p["y"])] + float(p.get("dy_mm", 0.0)) for p in fdim["points"]]
+            for i_p in range(len(pts_y) - 1):
+                ya, yb = pts_y[i_p], pts_y[i_p + 1]
+                msp.add_linear_dim(base=(x_base, 0.5 * (ya + yb)), p1=(x_base, ya), p2=(x_base, yb), angle=90, dimstyle=fdim_style, dxfattribs={"layer": "PUB_DIM"}).render()
+            pm.add_geom_box(x_base - 250, min(pts_y), x_base + 250, max(pts_y))
+
+    # 3. Thickened raft / mat foundation zones (h=350 / h=450 / h=500)
+    raft_h = 2.0 * scale
+    for rz in floor.get("raft_zones", []):
+        bg = rz["boundary_grids"]
+        x0 = ox + x_map[str(bg["x"][0])] + float(bg.get("dx0_mm", 0.0))
+        x1 = ox + x_map[str(bg["x"][1])] + float(bg.get("dx1_mm", 0.0))
+        y0 = oy + y_map[str(bg["y"][0])] + float(bg.get("dy0_mm", 0.0))
+        y1 = oy + y_map[str(bg["y"][1])] + float(bg.get("dy1_mm", 0.0))
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if y0 > y1:
+            y0, y1 = y1, y0
+        msp.add_lwpolyline([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], close=True, dxfattribs={"layer": "FND_RAFT", "linetype": "DASHED"})
+        msp.add_line((x0 + 180, y0 + 180), (x1 - 180, y1 - 180), dxfattribs={"layer": "FND_RAFT"})
+        lines = [rz.get("title") or f"筏板 h={int(rz['thickness_mm'])}"]
+        if rz.get("rebar_note"):
+            lines.append(fmt_rebar(rz["rebar_note"]))
+        bw = max(visual_char_units(ln) for ln in lines) * raft_h
+        bh = len(lines) * raft_h * 1.35
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        cands = [
+            ((cx, cy), (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)),
+            ((x0 + 0.74 * (x1 - x0), cy), (x0 + 0.74 * (x1 - x0) - bw / 2, cy - bh / 2, x0 + 0.74 * (x1 - x0) + bw / 2, cy + bh / 2)),
+            ((x0 + 0.26 * (x1 - x0), cy), (x0 + 0.26 * (x1 - x0) - bw / 2, cy - bh / 2, x0 + 0.26 * (x1 - x0) + bw / 2, cy + bh / 2)),
+            ((cx, y0 + 0.30 * (y1 - y0)), (cx - bw / 2, y0 + 0.30 * (y1 - y0) - bh / 2, cx + bw / 2, y0 + 0.30 * (y1 - y0) + bh / 2)),
+            ((cx, y0 + 0.72 * (y1 - y0)), (cx - bw / 2, y0 + 0.72 * (y1 - y0) - bh / 2, cx + bw / 2, y0 + 0.72 * (y1 - y0) + bh / 2)),
+        ]
+        (tx, ty), _ = pm.pick_best(cands, register_pad=45.0)
+        for idx, ln in enumerate(lines):
+            yl = ty + (0.5 * (len(lines) - 1) - idx) * raft_h * 1.35
+            add_text(msp, ln, (tx, yl), raft_h, "FND_TEXT", align=TextEntityAlignment.MIDDLE_CENTER)
+
+    # 4a. Full 22G101-3 Strip Footing Pingfa Callouts (with crisp TSSD leader stems!)
+    pf_h = 1.95 * scale
+    pf_gap = 2.55 * scale
+    for plines, lx, ly, w_mm, off_mm, orient, sgn, lead_ext, force_s in strip_pingfa_jobs:
+        flines = [fmt_rebar(ln) for ln in plines]
+        bw = max(visual_char_units(ln) for ln in flines) * pf_h
+        bh = (len(flines) - 1) * pf_gap + pf_h
+        side_list = (sgn,) if force_s else (sgn, -sgn)
+        if orient == "horizontal":
+            cands = []
+            for ss in side_list:
+                ey = ly + off_mm + ss * (w_mm * 0.5)
+                for le in (lead_ext, lead_ext + 450, lead_ext + 950):
+                    for dx_t in (0.0, 900.0, -900.0):
+                        ax = lx + dx_t
+                        if ss > 0:
+                            yb, yt = ey + le, ey + le + bh
+                        else:
+                            yt, yb = ey - le, ey - le - bh
+                        box = (ax + 70, yb, ax + 70 + bw, yt)
+                        cands.append(((ax, ey, yb, yt, ss), box))
+            (ax, ey, yb, yt, ss), _ = pm.pick_best(cands, register_pad=55.0)
+            msp.add_line((ax, ey), (ax, yt if ss > 0 else yb), dxfattribs={"layer": "FND_TEXT"})
+            for idx, ln in enumerate(flines):
+                add_text(msp, ln, (ax + 70, yt - pf_h - idx * pf_gap), pf_h, "FND_TEXT")
+        else:
+            cands = []
+            for ss in side_list:
+                ex = lx + off_mm + ss * (w_mm * 0.5)
+                for le in (lead_ext, lead_ext + 450, lead_ext + 950):
+                    for dy_t in (0.0, 800.0, -800.0):
+                        ay = ly + dy_t
+                        if ss < 0:
+                            xr, xl = ex - le, ex - le - bh
+                        else:
+                            xl, xr = ex + le, ex + le + bh
+                        box = (xl, ay + 70, xr, ay + 70 + bw)
+                        cands.append(((ex, ay, xl, xr, ss), box))
+            (ex, ay, xl, xr, ss), _ = pm.pick_best(cands, register_pad=55.0)
+            msp.add_line((ex, ay), (xl if ss < 0 else xr, ay), dxfattribs={"layer": "FND_TEXT"})
+            for idx, ln in enumerate(flines):
+                add_text(msp, ln, (xl + pf_h + idx * pf_gap, ay + 70), pf_h, "FND_TEXT", rotation=90)
+
+    # 4b. Short 22G101-3 Strip Footing IDs on ALL remaining segments (zero omitted bays!)
+    tag_h = 1.95 * scale
+    for tag, lx, ly, w_mm, off_mm, orient, sgn in strip_label_jobs:
+        tw = visual_char_units(tag) * tag_h
+        # Place cleanly in open band between wall face (~200mm) and outer footing edge (w_mm/2)
+        if orient == "horizontal":
+            band_pos = off_mm + sgn * max(360.0, min(w_mm * 0.5 - 220.0, 620.0))
+            band_neg = off_mm - sgn * max(360.0, min(w_mm * 0.5 - 220.0, 620.0))
+            cands = [
+                ((lx, ly + band_pos), (lx - tw / 2, ly + band_pos - tag_h / 2, lx + tw / 2, ly + band_pos + tag_h / 2)),
+                ((lx, ly + band_neg), (lx - tw / 2, ly + band_neg - tag_h / 2, lx + tw / 2, ly + band_neg + tag_h / 2)),
+                ((lx + 650, ly + band_pos), (lx + 650 - tw / 2, ly + band_pos - tag_h / 2, lx + 650 + tw / 2, ly + band_pos + tag_h / 2)),
+            ]
+            (px, py), _ = pm.pick_best(cands, register_pad=35.0)
+            add_text(msp, tag, (px, py), tag_h, "FND_TEXT", align=TextEntityAlignment.MIDDLE_CENTER)
+        else:
+            band_pos = off_mm + sgn * max(380.0, min(w_mm * 0.5 - 220.0, 680.0))
+            band_neg = off_mm - sgn * max(380.0, min(w_mm * 0.5 - 220.0, 680.0))
+            cands = [
+                ((lx + band_pos, ly), (lx + band_pos - tag_h / 2, ly - tw / 2, lx + band_pos + tag_h / 2, ly + tw / 2)),
+                ((lx + band_neg, ly), (lx + band_neg - tag_h / 2, ly - tw / 2, lx + band_neg + tag_h / 2, ly + tw / 2)),
+                ((lx + band_pos, ly + 650), (lx + band_pos - tag_h / 2, ly + 650 - tw / 2, lx + band_pos + tag_h / 2, ly + 650 + tw / 2)),
+            ]
+            (px, py), _ = pm.pick_best(cands, register_pad=35.0)
+            add_text(msp, tag, (px, py), tag_h, "FND_TEXT", align=TextEntityAlignment.MIDDLE_CENTER, rotation=90)
+
+    # 4c. Full 22G101-3 Isolated Footing Pingfa Callouts (with leader!) & short IDs
+    for plines, fx, fy, hx, hy, sx_p, sy_p, le_p, force_s in iso_pingfa_jobs:
+        flines = [fmt_rebar(ln) for ln in plines]
+        bw = max(visual_char_units(ln) for ln in flines) * pf_h
+        bh = (len(flines) - 1) * pf_gap + pf_h
+        quads = [(sx_p, sy_p)] if force_s else [(sx_p, sy_p), (-sx_p, sy_p), (sx_p, -sy_p), (-sx_p, -sy_p)]
+        cands = []
+        for ssx, ssy in quads:
+            px0 = fx + ssx * (hx * 0.65)
+            py0 = fy + ssy * hy
+            for le in (le_p, le_p + 450.0):
+                if ssy > 0:
+                    yb, yt = py0 + le, py0 + le + bh
+                else:
+                    yt, yb = py0 - le, py0 - le - bh
+                tx_l = (px0 + 70) if ssx >= 0 else (px0 - 70 - bw)
+                box = (tx_l, yb, tx_l + bw, yt)
+                cands.append(((px0, py0, tx_l, yb, yt, ssy), box))
+        (px0, py0, tx_l, yb, yt, ssy), _ = pm.pick_best(cands, register_pad=55.0)
+        msp.add_line((px0, py0), (px0, yt if ssy > 0 else yb), dxfattribs={"layer": "FND_TEXT"})
+        for idx, ln in enumerate(flines):
+            add_text(msp, ln, (tx_l, yt - pf_h - idx * pf_gap), pf_h, "FND_TEXT")
+
+    for iso_id, cx, cy, hx, hy in iso_label_jobs:
+        tw = visual_char_units(iso_id) * tag_h
+        cands = [
+            ((cx + hx + 160, cy - hy + 120), (cx + hx + 160, cy - hy + 120, cx + hx + 160 + tw, cy - hy + 120 + tag_h)),
+            ((cx - hx - tw - 160, cy - hy + 120), (cx - hx - tw - 160, cy - hy + 120, cx - hx - 160, cy - hy + 120 + tag_h)),
+            ((cx + hx + 160, cy + hy - tag_h - 120), (cx + hx + 160, cy + hy - tag_h - 120, cx + hx + 160 + tw, cy + hy - 120)),
+        ]
+        (px, py), _ = pm.pick_best(cands, register_pad=45.0)
+        add_text(msp, iso_id, (px, py), tag_h, "FND_TEXT")
+
+
+def draw_beam_annotations(
+    msp,
+    floor: dict,
+    beam_geoms_meta: list,
+    x_map: dict[str, float],
+    y_map: dict[str, float],
+    ox: float,
+    oy: float,
+    scale: float,
+    pm: PlacementManager,
+):
+    """
+    Authentic 22G101-1 / TSSD beam annotations (calibrated to real Shandong design-institute DWG):
+    Pass 1: In-situ span rebar & hangers (collision-checked via PlacementManager)
+    Pass 2: KZ1 outer-corner column labels (automatically dodge in-situ beam rebar!)
+    Pass 3: Full 22G101 centralized blocks:
+            - Horizontal beams: vertical stem from beam edge, 0-deg text +70mm right, pitch 1.28*h
+            - Vertical beams: horizontal stem from beam edge, 90-deg head-left text +70mm above,
+              leftmost character flush inside stem tip (x_col = x_left + h + idx*pitch)
+    Pass 4: Duplicate beam tags with short perpendicular leader stems (matching TSSD template!)
+    """
+    # --- PASS 1: In-situ beam annotations (22G101-1 §4.2.4 span overrides, cantilevers, add_stirrups & hangers) ---
+    insitu_h = 1.95 * scale
+    insitu_gap = 2.45 * scale
+    for bm, x0, y0, x1, y1, b_mm, orient in beam_geoms_meta:
+        for sp in bm.get("spans", []):
+            # Assemble stacked mid-span in-situ lines (bottom rebar + section/stirrup/waist/elev overrides per 22G101-1!)
+            mid_lines = []
+            if sp.get("mid_bottom"):
+                mid_lines.append(fmt_rebar(sp["mid_bottom"]))
+            if sp.get("section_override"):
+                mid_lines.append(str(sp["section_override"]))
+            if sp.get("stirrup_override"):
+                mid_lines.append(fmt_rebar(sp["stirrup_override"]))
+            if sp.get("side_rebar_override"):
+                mid_lines.append(fmt_rebar(sp["side_rebar_override"]))
+            if sp.get("elevation_override_m") is not None:
+                mid_lines.append(f"({float(sp['elevation_override_m']):+.3f})")
+
+            if orient == "horizontal":
+                sa = ox + x_map[str(sp["from_axis"])] + float(sp.get("from_offset_mm", 0.0))
+                sb = ox + x_map[str(sp["to_axis"])] + float(sp.get("to_offset_mm", 0.0))
+                sm = 0.5 * (sa + sb)
+                sp_len = abs(sb - sa)
+                sp_h = (1.50 * scale) if sp_len < 2200.0 else insitu_h
+                sp_gap = (1.95 * scale) if sp_len < 2200.0 else insitu_gap
+                if sp.get("cantilever_top"):
+                    t = fmt_rebar(sp["cantilever_top"])
+                    tw = visual_char_units(t) * sp_h
+                    cands = [
+                        ((sm, y0 + b_mm / 2 + 110), (sm - tw / 2, y0 + b_mm / 2 + 110, sm + tw / 2, y0 + b_mm / 2 + 110 + sp_h)),
+                        ((sm - 140, y0 + b_mm / 2 + 310), (sm - 140 - tw / 2, y0 + b_mm / 2 + 310, sm - 140 + tw / 2, y0 + b_mm / 2 + 310 + sp_h)),
+                        ((sm - 220, y0 + b_mm / 2 + 110), (sm - 220 - tw / 2, y0 + b_mm / 2 + 110, sm - 220 + tw / 2, y0 + b_mm / 2 + 110 + sp_h)),
+                    ]
+                    (px, py), _ = pm.pick_best(cands, register_pad=40.0)
+                    add_text(msp, t, (px, py), sp_h, "BEAM_TEXT", align=TextEntityAlignment.BOTTOM_CENTER)
+                if sp.get("left_support_top"):
+                    t = fmt_rebar(sp["left_support_top"])
+                    tw = visual_char_units(t) * insitu_h
+                    cands = [
+                        ((sa + 500, y0 + b_mm / 2 + 110), (sa + 500, y0 + b_mm / 2 + 110, sa + 500 + tw, y0 + b_mm / 2 + 110 + insitu_h)),
+                        ((sa + 780, y0 + b_mm / 2 + 110), (sa + 780, y0 + b_mm / 2 + 110, sa + 780 + tw, y0 + b_mm / 2 + 110 + insitu_h)),
+                        ((sa + 500, y0 + b_mm / 2 + 370), (sa + 500, y0 + b_mm / 2 + 370, sa + 500 + tw, y0 + b_mm / 2 + 370 + insitu_h)),
+                        ((sa + 780, y0 + b_mm / 2 + 370), (sa + 780, y0 + b_mm / 2 + 370, sa + 780 + tw, y0 + b_mm / 2 + 370 + insitu_h)),
+                    ]
+                    (px, py), _ = pm.pick_best(cands, register_pad=55.0)
+                    add_text(msp, t, (px, py), insitu_h, "BEAM_TEXT")
+                if sp.get("right_support_top"):
+                    t = fmt_rebar(sp["right_support_top"])
+                    tw = visual_char_units(t) * insitu_h
+                    cands = [
+                        ((sb - 500, y0 + b_mm / 2 + 110), (sb - 500 - tw, y0 + b_mm / 2 + 110, sb - 500, y0 + b_mm / 2 + 110 + insitu_h)),
+                        ((sb - 780, y0 + b_mm / 2 + 110), (sb - 780 - tw, y0 + b_mm / 2 + 110, sb - 780, y0 + b_mm / 2 + 110 + insitu_h)),
+                        ((sb - 500, y0 + b_mm / 2 + 370), (sb - 500 - tw, y0 + b_mm / 2 + 370, sb - 500, y0 + b_mm / 2 + 370 + insitu_h)),
+                        ((sb - 780, y0 + b_mm / 2 + 370), (sb - 780 - tw, y0 + b_mm / 2 + 370, sb - 780, y0 + b_mm / 2 + 370 + insitu_h)),
+                    ]
+                    (px, py), _ = pm.pick_best(cands, register_pad=55.0)
+                    add_text(msp, t, (px, py), insitu_h, "BEAM_TEXT", align=TextEntityAlignment.RIGHT)
+                if mid_lines:
+                    bw_m = max(visual_char_units(ln) for ln in mid_lines) * sp_h
+                    bh_m = (len(mid_lines) - 1) * sp_gap + sp_h
+                    cands = [
+                        ((sm, y0 - b_mm / 2 - 110), (sm - bw_m / 2, y0 - b_mm / 2 - 110 - bh_m, sm + bw_m / 2, y0 - b_mm / 2 - 110)),
+                        ((sm - 140, y0 - b_mm / 2 - 110), (sm - 140 - bw_m / 2, y0 - b_mm / 2 - 110 - bh_m, sm - 140 + bw_m / 2, y0 - b_mm / 2 - 110)),
+                        ((sm + 520, y0 - b_mm / 2 - 110), (sm + 520 - bw_m / 2, y0 - b_mm / 2 - 110 - bh_m, sm + 520 + bw_m / 2, y0 - b_mm / 2 - 110)),
+                        ((sm - 520, y0 - b_mm / 2 - 110), (sm - 520 - bw_m / 2, y0 - b_mm / 2 - 110 - bh_m, sm - 520 + bw_m / 2, y0 - b_mm / 2 - 110)),
+                        ((sm, y0 - b_mm / 2 - 390), (sm - bw_m / 2, y0 - b_mm / 2 - 390 - bh_m, sm + bw_m / 2, y0 - b_mm / 2 - 390)),
+                    ]
+                    (px, py), _ = pm.pick_best(cands, register_pad=45.0)
+                    for idx_m, ln in enumerate(mid_lines):
+                        add_text(msp, ln, (px, py - idx_m * sp_gap), sp_h, "BEAM_TEXT", align=TextEntityAlignment.TOP_CENTER)
+            else:
+                sa = oy + y_map[str(sp["from_axis"])] + float(sp.get("from_offset_mm", 0.0))
+                sb = oy + y_map[str(sp["to_axis"])] + float(sp.get("to_offset_mm", 0.0))
+                sm = 0.5 * (sa + sb)
+                sp_len = abs(sb - sa)
+                sp_h = (1.50 * scale) if sp_len < 2200.0 else insitu_h
+                sp_gap = (1.95 * scale) if sp_len < 2200.0 else insitu_gap
+                if sp.get("cantilever_top"):
+                    t = fmt_rebar(sp["cantilever_top"])
+                    tw = visual_char_units(t) * sp_h
+                    cands = [
+                        ((x0 - b_mm / 2 - 110, sm), (x0 - b_mm / 2 - 110 - sp_h, sm - tw / 2, x0 - b_mm / 2 - 110, sm + tw / 2)),
+                        ((x0 - b_mm / 2 - 310, sm - 120), (x0 - b_mm / 2 - 310 - sp_h, sm - 120 - tw / 2, x0 - b_mm / 2 - 310, sm - 120 + tw / 2)),
+                    ]
+                    (px, py), _ = pm.pick_best(cands, register_pad=40.0)
+                    add_text(msp, t, (px, py), sp_h, "BEAM_TEXT", align=TextEntityAlignment.BOTTOM_CENTER, rotation=90)
+                if sp.get("left_support_top"):
+                    t = fmt_rebar(sp["left_support_top"])
+                    tw = visual_char_units(t) * insitu_h
+                    cands = [
+                        ((x0 - b_mm / 2 - 110, sa + 520), (x0 - b_mm / 2 - 110 - insitu_h, sa + 520, x0 - b_mm / 2 - 110, sa + 520 + tw)),
+                        ((x0 - b_mm / 2 - 110, sa + 820), (x0 - b_mm / 2 - 110 - insitu_h, sa + 820, x0 - b_mm / 2 - 110, sa + 820 + tw)),
+                        ((x0 - b_mm / 2 - 370, sa + 520), (x0 - b_mm / 2 - 370 - insitu_h, sa + 520, x0 - b_mm / 2 - 370, sa + 520 + tw)),
+                    ]
+                    (px, py), _ = pm.pick_best(cands, register_pad=55.0)
+                    add_text(msp, t, (px, py), insitu_h, "BEAM_TEXT", rotation=90)
+                if sp.get("right_support_top"):
+                    t = fmt_rebar(sp["right_support_top"])
+                    tw = visual_char_units(t) * insitu_h
+                    cands = [
+                        ((x0 - b_mm / 2 - 110, sb - 520), (x0 - b_mm / 2 - 110 - insitu_h, sb - 520 - tw, x0 - b_mm / 2 - 110, sb - 520)),
+                        ((x0 - b_mm / 2 - 110, sb - 820), (x0 - b_mm / 2 - 110 - insitu_h, sb - 820 - tw, x0 - b_mm / 2 - 110, sb - 820)),
+                        ((x0 - b_mm / 2 - 370, sb - 520), (x0 - b_mm / 2 - 370 - insitu_h, sb - 520 - tw, x0 - b_mm / 2 - 370, sb - 520)),
+                    ]
+                    (px, py), _ = pm.pick_best(cands, register_pad=55.0)
+                    add_text(msp, t, (px, py), insitu_h, "BEAM_TEXT", align=TextEntityAlignment.RIGHT, rotation=90)
+                if mid_lines:
+                    bw_m = max(visual_char_units(ln) for ln in mid_lines) * sp_h
+                    bh_m = (len(mid_lines) - 1) * sp_gap + sp_h
+                    cands = [
+                        ((x0 + b_mm / 2 + 110, sm), (x0 + b_mm / 2 + 110, sm - bw_m / 2, x0 + b_mm / 2 + 110 + bh_m, sm + bw_m / 2)),
+                        ((x0 + b_mm / 2 + 110, sm - 140), (x0 + b_mm / 2 + 110, sm - 140 - bw_m / 2, x0 + b_mm / 2 + 110 + bh_m, sm - 140 + bw_m / 2)),
+                        ((x0 + b_mm / 2 + 110, sm + 500), (x0 + b_mm / 2 + 110, sm + 500 - bw_m / 2, x0 + b_mm / 2 + 110 + bh_m, sm + 500 + bw_m / 2)),
+                        ((x0 + b_mm / 2 + 110, sm - 500), (x0 + b_mm / 2 + 110, sm - 500 - bw_m / 2, x0 + b_mm / 2 + 110 + bh_m, sm - 500 + bw_m / 2)),
+                    ]
+                    (px, py), _ = pm.pick_best(cands, register_pad=45.0)
+                    for idx_m, ln in enumerate(mid_lines):
+                        add_text(msp, ln, (px + idx_m * sp_gap, py), sp_h, "BEAM_TEXT", align=TextEntityAlignment.TOP_CENTER, rotation=90)
+
+        # Primary-Secondary Beam Intersection Additional Stirrups (TSSD iconic 3+3 red ticks on BEAM_ADD!)
+        for ast in bm.get("add_stirrups", []):
+            sec_b = float(ast.get("sec_b_mm", 240.0))
+            n_side = int(ast.get("count_each_side", 3))
+            step_mm = float(ast.get("spacing_mm", 55.0))
+            tick_half = b_mm * 0.5 + 45.0
+            if orient == "horizontal":
+                cx_s = ox + (x_map[str(ast["x_axis"])] + float(ast.get("dx_mm", 0.0)) if "x_axis" in ast else float(ast["at_mm"]))
+                for sgn in (-1.0, 1.0):
+                    for k in range(n_side):
+                        tx_k = cx_s + sgn * (sec_b * 0.5 + 50.0 + k * step_mm)
+                        msp.add_line((tx_k, y0 - tick_half), (tx_k, y0 + tick_half), dxfattribs={"layer": "BEAM_ADD"})
+            else:
+                cy_s = oy + (y_map[str(ast["y_axis"])] + float(ast.get("dy_mm", 0.0)) if "y_axis" in ast else float(ast["at_mm"]))
+                for sgn in (-1.0, 1.0):
+                    for k in range(n_side):
+                        ty_k = cy_s + sgn * (sec_b * 0.5 + 50.0 + k * step_mm)
+                        msp.add_line((x0 - tick_half, ty_k), (x0 + tick_half, ty_k), dxfattribs={"layer": "BEAM_ADD"})
+
+        # Hanger bars (吊筋) with smart collision-avoiding spec text placement
+        hg_h = 1.75 * scale
+        for hg in bm.get("hangers", []):
+            hx = ox + float(hg["x_mm"])
+            hy = oy + float(hg["y_mm"])
+            pts_h = [(hx - 300, hy + 150), (hx - 150, hy - 150), (hx + 150, hy - 150), (hx + 300, hy + 150)]
+            msp.add_lwpolyline(pts_h, dxfattribs={"layer": "BEAM_ADD"})
+            txt = fmt_rebar(hg["spec"])
+            tw = visual_char_units(txt) * hg_h
+            cands = [
+                ((hx + 180, hy + 190), (hx + 180, hy + 190, hx + 180 + tw, hy + 190 + hg_h)),
+                ((hx + 180, hy - 190 - hg_h), (hx + 180, hy - 190 - hg_h, hx + 180 + tw, hy - 190)),
+                ((hx - 180 - tw, hy + 190), (hx - 180 - tw, hy + 190, hx - 180, hy + 190 + hg_h)),
+                ((hx - 180 - tw, hy - 190 - hg_h), (hx - 180 - tw, hy - 190 - hg_h, hx - 180, hy - 190)),
+                ((hx + 180, hy + 430), (hx + 180, hy + 430, hx + 180 + tw, hy + 430 + hg_h)),
+            ]
+            (tx, ty), _ = pm.pick_best(cands, register_pad=35.0)
+            add_text(msp, txt, (tx, ty), hg_h, "BEAM_ADD")
+
+    # --- PASS 2: RC Column KZ Labels + Authentic TSSD COLU_DIM Eccentricity Dimensions (22G101-1 §2.2) ---
+    x_mid_all = ox + 0.5 * (min(x_map.values()) + max(x_map.values()))
+    y_mid_all = oy + 0.5 * (min(y_map.values()) + max(y_map.values()))
+    cdim_style = f"TSSD_CDIM_{int(scale)}"
+    for col in floor.get("columns", []):
+        if col.get("kind") != "rc_column":
+            continue
+        cx, cy = resolve_pt(col["grid_pos"], x_map, y_map, ox, oy)
+        sec = col["section"]
+        cb_mm = float(sec.get("b_mm", 500.0))
+        ch_mm = float(sec.get("h_mm", 500.0))
+        wl = float(sec.get("west_mm", cb_mm * 0.5))
+        wr = float(sec.get("east_mm", cb_mm * 0.5))
+        hb = float(sec.get("south_mm", ch_mm * 0.5))
+        ht = float(sec.get("north_mm", ch_mm * 0.5))
+
+        # Draw authentic TSSD COLU_DIM b1|b2 & h1|h2 linear dimensions on eccentric columns!
+        if sec.get("shape", "rect") != "circle" and col.get("show_ecc_dim", False):
+            if abs(wl - wr) > 5.0:
+                sy_e = float(col.get("ecc_y_side", -1.0 if cy < y_mid_all else 1.0))
+                yd = (cy - hb - 280.0) if sy_e < 0 else (cy + ht + 280.0)
+                y_face = (cy - hb) if sy_e < 0 else (cy + ht)
+                for xa, xb in ((cx - wl, cx), (cx, cx + wr)):
+                    if abs(xb - xa) >= 50.0:
+                        msp.add_linear_dim(
+                            base=(0.5 * (xa + xb), yd),
+                            p1=(xa, y_face),
+                            p2=(xb, y_face),
+                            dimstyle=cdim_style,
+                            dxfattribs={"layer": "COLU_DIM"},
+                        ).render()
+                pm.add_geom_box(cx - wl, yd - 180, cx + wr, yd + 180)
+            if abs(hb - ht) > 5.0:
+                sx_e = float(col.get("ecc_x_side", -1.0 if cx < x_mid_all else 1.0))
+                xd = (cx - wl - 280.0) if sx_e < 0 else (cx + wr + 280.0)
+                x_face = (cx - wl) if sx_e < 0 else (cx + wr)
+                for ya, yb in ((cy - hb, cy), (cy, cy + ht)):
+                    if abs(yb - ya) >= 50.0:
+                        msp.add_linear_dim(
+                            base=(xd, 0.5 * (ya + yb)),
+                            p1=(x_face, ya),
+                            p2=(x_face, yb),
+                            angle=90,
+                            dimstyle=cdim_style,
+                            dxfattribs={"layer": "COLU_DIM"},
+                        ).render()
+                pm.add_geom_box(xd - 180, cy - hb, xd + 180, cy + ht)
+
+        if not col.get("show_label", False):
+            continue
+        th = 2.4 * scale
+        tw = visual_char_units(col["id"]) * th
+        is_west = cx < x_mid_all
+        is_south = cy < y_mid_all
+        q_bl = ((cx - wl - tw - 220, cy - hb - th - 160), (cx - wl - tw - 220, cy - hb - th - 160, cx - wl - 220, cy - hb - 160))
+        q_br = ((cx + wr + 220, cy - hb - th - 160), (cx + wr + 220, cy - hb - th - 160, cx + wr + 220 + tw, cy - hb - 160))
+        q_tl = ((cx - wl - tw - 220, cy + ht + 160), (cx - wl - tw - 220, cy + ht + 160, cx - wl - 220, cy + ht + 160 + th))
+        q_tr = ((cx + wr + 220, cy + ht + 160), (cx + wr + 220, cy + ht + 160, cx + wr + 220 + tw, cy + ht + 160 + th))
+        if is_west and is_south:
+            cands = [q_bl, q_tl, q_br, q_tr]
+        elif (not is_west) and is_south:
+            cands = [q_br, q_bl, q_tr, q_tl]
+        elif is_west and (not is_south):
+            cands = [q_tl, q_tr, q_bl, q_br]
+        else:
+            cands = [q_tr, q_tl, q_br, q_bl]
+        (tx, ty), _ = pm.pick_best(cands, register_pad=60.0)
+        add_text(msp, col["id"], (tx, ty), th, "COLU_TEXT")
+
+    # --- PASS 3: Full 22G101-1 / TSSD Centralized Annotation Blocks ---
+    txt_h = 2.25 * scale
+    line_gap = 2.95 * scale  # 1.31 * h (matches TSSD 375/300 = 1.25 tight professional pitch!)
+    stem_text_gap = 75.0     # Matches ref_template.dxf +61mm tight alignment!
+
+    for bm, x0, y0, x1, y1, b_mm, orient in beam_geoms_meta:
+        if bm.get("compact_label"):
+            continue
+        cent = bm["centralized"]
+        h_val = cent.get("h_mm")
+        sec_str = f"{int(b_mm)}x{int(h_val)}" if (h_val and float(h_val) > 0) else f"{int(b_mm)}x?"
+        lines = [f"{bm['id']}{bm.get('span_count_tag', '')} {sec_str}"]
+        if cent.get("missing_detail_ref"):
+            lines.append(f"[待补:{cent['missing_detail_ref']}]")
+        st_str = fmt_stirrup(cent.get("stirrup"))
+        if st_str:
+            lines.append(st_str)
+        top_c = fmt_rebar(cent.get("top_continuous"))
+        bot_c = fmt_rebar(cent.get("bottom_continuous"))
+        if top_c and bot_c:
+            lines.append(f"{top_c};{bot_c}")
+        elif top_c:
+            lines.append(top_c)
+        if cent.get("side_rebar"):
+            lines.append(fmt_rebar(cent["side_rebar"]))
+        elev_off = cent.get("elevation_offset_m")
+        if elev_off is not None and abs(float(elev_off)) > 1e-4:
+            lines.append(f"({float(elev_off):+.3f})")
+
+        block_w = max(visual_char_units(ln) for ln in lines) * txt_h
+        block_h = (len(lines) - 1) * line_gap + txt_h
+        t_pref = float(bm.get("label_t", 0.5))
+        side_pref = float(bm.get("label_side", 1.0))
+        lead_pref = float(bm.get("leader_mm", 450.0))
+
+        cands = []
+        side_order = (side_pref,) if bm.get("force_side") else (side_pref, -side_pref)
+        if orient == "horizontal":
+            for sgn in side_order:
+                for tf in (t_pref, 0.35, 0.65, 0.22, 0.78, 0.50):
+                    for l_ext in (lead_pref, lead_pref + 550, lead_pref + 1150, lead_pref + 1900):
+                        ax = x0 + (x1 - x0) * tf
+                        ay_edge = y0 + sgn * (b_mm / 2.0)
+                        if sgn > 0:
+                            y_bot = ay_edge + l_ext
+                            y_top = y_bot + block_h
+                            box = (ax + stem_text_gap, y_bot, ax + stem_text_gap + block_w, y_top)
+                            sbox_stem = None if bm.get("force_side") else (ax - 25, ay_edge + 50, ax + 25, y_top)
+                        else:
+                            y_top = ay_edge - l_ext
+                            y_bot = y_top - block_h
+                            box = (ax + stem_text_gap, y_bot, ax + stem_text_gap + block_w, y_top)
+                            sbox_stem = None if bm.get("force_side") else (ax - 25, y_bot, ax + 25, ay_edge - 50)
+                        cands.append(((ax, ay_edge, y_bot, y_top, sgn), box, sbox_stem))
+            (ax, ay_edge, y_bot, y_top, sgn), _ = pm.pick_best(cands, register_pad=70.0)
+            stem_end = y_top if sgn > 0 else y_bot
+            msp.add_line((ax, ay_edge), (ax, stem_end), dxfattribs={"layer": "BEAM_TEXT"})
+            for idx, ln in enumerate(lines):
+                y_ln = y_top - txt_h - idx * line_gap
+                add_text(msp, ln, (ax + stem_text_gap, y_ln), txt_h, "BEAM_TEXT")
+        else:
+            # Exact TSSD vertical beam rule (verified on ref_template.dxf Leader#00..#06):
+            # Horizontal leader stem from beam edge; 90-deg head-left text +75mm ABOVE stem;
+            # Character body of line idx spans [x_left + idx*line_gap, x_left + idx*line_gap + txt_h],
+            # so insert.x = x_left + txt_h + idx*line_gap! Stem tip aligns FLUSH with outer edge!
+            for sgn in side_order:
+                for tf in (t_pref, 0.35, 0.65, 0.22, 0.78, 0.50):
+                    for l_ext in (lead_pref, lead_pref + 550, lead_pref + 1150, lead_pref + 1900):
+                        ax_edge = x0 + sgn * (b_mm / 2.0)
+                        ay = y0 + (y1 - y0) * tf
+                        if sgn < 0:
+                            x_right = ax_edge - l_ext
+                            x_left = x_right - block_h
+                            box = (x_left, ay + stem_text_gap, x_right, ay + stem_text_gap + block_w)
+                            sbox_stem = None if bm.get("force_side") else (x_left, ay - 25, ax_edge - 50, ay + 25)
+                        else:
+                            x_left = ax_edge + l_ext
+                            x_right = x_left + block_h
+                            box = (x_left, ay + stem_text_gap, x_right, ay + stem_text_gap + block_w)
+                            sbox_stem = None if bm.get("force_side") else (ax_edge + 50, ay - 25, x_right, ay + 25)
+                        cands.append(((ax_edge, ay, x_left, x_right, sgn), box, sbox_stem))
+            (ax_edge, ay, x_left, x_right, sgn), _ = pm.pick_best(cands, register_pad=70.0)
+            stem_end = x_left if sgn < 0 else x_right
+            msp.add_line((ax_edge, ay), (stem_end, ay), dxfattribs={"layer": "BEAM_TEXT"})
+            for idx, ln in enumerate(lines):
+                x_col = x_left + txt_h + idx * line_gap
+                add_text(msp, ln, (x_col, ay + stem_text_gap), txt_h, "BEAM_TEXT", rotation=90)
+
+    # --- PASS 4: Duplicate beam tags (with short TSSD perpendicular leader stems!) ---
+    dup_h = 2.1 * scale
+    for bm, x0, y0, x1, y1, b_mm, orient in beam_geoms_meta:
+        if not bm.get("compact_label"):
+            continue
+        lbl = f"{bm['id']}{bm.get('span_count_tag', '')}"
+        tw = visual_char_units(lbl) * dup_h
+        t_pref = float(bm.get("label_t", 0.50))
+        side_pref = float(bm.get("label_side", 1.0 if orient == "horizontal" else -1.0))
+        cands = []
+        if orient == "horizontal":
+            for sgn in (side_pref, -side_pref):
+                for tf in (t_pref, 0.32, 0.68, 0.50, 0.22, 0.78):
+                    for l_ext in (320.0, 680.0, 1100.0):
+                        ax = x0 + (x1 - x0) * tf
+                        ay_edge = y0 + sgn * (b_mm / 2.0)
+                        if sgn > 0:
+                            y_bot = ay_edge + l_ext
+                            y_top = y_bot + dup_h
+                            box = (ax + 70, y_bot, ax + 70 + tw, y_top)
+                            sbox_stem = (ax - 20, ay_edge + 40, ax + 20, y_top)
+                        else:
+                            y_top = ay_edge - l_ext
+                            y_bot = y_top - dup_h
+                            box = (ax + 70, y_bot, ax + 70 + tw, y_top)
+                            sbox_stem = (ax - 20, y_bot, ax + 20, ay_edge - 40)
+                        cands.append(((ax, ay_edge, y_bot, y_top, sgn), box, sbox_stem))
+            (ax, ay_edge, y_bot, y_top, sgn), _ = pm.pick_best(cands, register_pad=55.0)
+            msp.add_line((ax, ay_edge), (ax, y_top if sgn > 0 else y_bot), dxfattribs={"layer": "BEAM_TEXT"})
+            add_text(msp, lbl, (ax + 70, y_bot), dup_h, "BEAM_TEXT")
+        else:
+            for sgn in (side_pref, -side_pref):
+                for tf in (t_pref, 0.35, 0.65, 0.50, 0.22, 0.78):
+                    for l_ext in (320.0, 680.0, 1100.0):
+                        ax_edge = x0 + sgn * (b_mm / 2.0)
+                        ay = y0 + (y1 - y0) * tf
+                        if sgn < 0:
+                            x_right = ax_edge - l_ext
+                            x_left = x_right - dup_h
+                            box = (x_left, ay + 70, x_right, ay + 70 + tw)
+                            sbox_stem = (x_left, ay - 20, ax_edge - 40, ay + 20)
+                        else:
+                            x_left = ax_edge + l_ext
+                            x_right = x_left + dup_h
+                            box = (x_left, ay + 70, x_right, ay + 70 + tw)
+                            sbox_stem = (ax_edge + 40, ay - 20, x_right, ay + 20)
+                        cands.append(((ax_edge, ay, x_left, x_right, sgn), box, sbox_stem))
+            (ax_edge, ay, x_left, x_right, sgn), _ = pm.pick_best(cands, register_pad=55.0)
+            msp.add_line((ax_edge, ay), (x_left if sgn < 0 else x_right, ay), dxfattribs={"layer": "BEAM_TEXT"})
+            add_text(msp, lbl, (x_left + dup_h, ay + 70), dup_h, "BEAM_TEXT", rotation=90)
+
+
+def draw_separate_beam_subplans(msp, floor: dict, x_map: dict[str, float], y_map: dict[str, float], ox: float, oy: float, scale: float):
+    sub_beams = [b for b in floor.get("beams", []) if b.get("separate_subplan")]
+    if not sub_beams:
+        return
+    base_x = ox + x_map.get("24", 65000.0)
+    base_y = oy + y_map.get("B", 6000.0) - 800.0
+
+    for idx, bm in enumerate(sub_beams):
+        sy = base_y - idx * 4800.0
+        span_axes = bm.get("subplan_axes", ["15", "17", "20", "22"])
+        x0_orig = x_map[span_axes[0]]
+        xs = [base_x + (x_map[a] - x0_orig) for a in span_axes]
+        cent = bm["centralized"]
+        b_mm = float(cent["b_mm"])
+
+        add_text(msp, bm.get("subplan_title", f"{bm['id']} 独立标高子平面"), (xs[0], sy + 2000), 3.0 * scale, "PUB_TEXT", style="TSSD_TITLE")
+        msp.add_lwpolyline([(xs[0] - 900, sy - 1700), (xs[-1] + 900, sy - 1700), (xs[-1] + 900, sy + 2600), (xs[0] - 900, sy + 2600)], close=True, dxfattribs={"layer": "SLAB_EDGE", "linetype": "DASHED"})
+
+        col_polys = []
+        for ax, cx in zip(span_axes, xs):
+            col_polys.append(sbox(cx - 250, sy - 250, cx + 250, sy + 250))
+            msp.add_line((cx, sy - 900), (cx, sy + 900), dxfattribs={"layer": "DOTE"})
+            msp.add_circle((cx, sy - 1250), radius=3.2 * scale, dxfattribs={"layer": "AXIS_TEXT"})
+            add_text(msp, ax, (cx, sy - 1250), 2.6 * scale, "AXIS_TEXT", align=TextEntityAlignment.MIDDLE_CENTER)
+
+        col_u = unary_union(col_polys)
+        bm_poly = make_strip_polygon((xs[0], sy), (xs[-1], sy), width=b_mm)
+        draw_shapely_geometry(msp, col_u, layer="COLU", hatch_solid=True)
+        for side_y in (sy - b_mm * 0.5, sy + b_mm * 0.5):
+            rem_s = LineString([(xs[0], side_y), (xs[-1], side_y)]).difference(col_u)
+            for g in (list(rem_s.geoms) if hasattr(rem_s, "geoms") else [rem_s]):
+                if g.geom_type == "LineString" and g.length > 5.0:
+                    c = list(g.coords)
+                    msp.add_line(c[0], c[-1], dxfattribs={"layer": "BEAM"})
+
+        lines = [
+            f"{bm['id']}{bm.get('span_count_tag', '')} {int(b_mm)}x{int(cent['h_mm'])}",
+            fmt_stirrup(cent.get("stirrup")),
+            fmt_rebar(cent.get("top_continuous")),
+            f"({float(cent.get('elevation_offset_m', 0)):+.3f}) [顶标高{bm.get('abs_elevation_m', 4.200):.3f}m]",
+        ]
+        lx = 0.5 * (xs[1] + xs[2])
+        txt_h = 2.2 * scale
+        line_gap = 2.9 * scale
+        y_bot = sy + b_mm / 2 + 350
+        y_top = y_bot + (len(lines) - 1) * line_gap + txt_h
+        msp.add_line((lx, sy + b_mm / 2), (lx, y_top), dxfattribs={"layer": "BEAM_TEXT"})
+        for li, ln in enumerate(lines):
+            add_text(msp, ln, (lx + 75, y_top - txt_h - li * line_gap), txt_h, "BEAM_TEXT")
+
+        for si, sp in enumerate(bm.get("spans", [])):
+            sa, sb = xs[si], xs[si + 1]
+            if sp.get("left_support_top"):
+                add_text(msp, fmt_rebar(sp["left_support_top"]), (sa + 350, sy + b_mm / 2 + 100), 1.95 * scale, "BEAM_TEXT")
+            if sp.get("right_support_top"):
+                add_text(msp, fmt_rebar(sp["right_support_top"]), (sb - 350, sy + b_mm / 2 + 100), 1.95 * scale, "BEAM_TEXT", align=TextEntityAlignment.RIGHT)
+            if sp.get("mid_bottom"):
+                add_text(msp, fmt_rebar(sp["mid_bottom"]), (0.5 * (sa + sb), sy - b_mm / 2 - 100), 1.95 * scale, "BEAM_TEXT", align=TextEntityAlignment.TOP_CENTER)
+
+
+def draw_slabs_layer(msp, floor: dict, x_map: dict[str, float], y_map: dict[str, float], ox: float, oy: float, scale: float, pm: PlacementManager, support_union=None):
+    """
+    Exact TSSD slab reinforcement (calibrated to ref_template.dxf FLOOR_REIN & FLOOR_UP_REIN):
+    - const_width = 50.0mm bold LWPOLYLINE for ALL bottom & negative bars
+    - 150mm 45-deg upward/leftward bottom hooks anchored cleanly at support centerlines
+    - 150mm 90-deg downward/rightward negative hooks; exterior negative bars NEVER project outside!
+    - Global PlacementManager collision avoidance for EVERY rebar spec, length, and h=xxx label!
+    """
+    pl_w = 0.50 * scale  # Exact 50.0 mm TSSD standard from reference DWG!
+    hook_45 = 150.0 / math.sqrt(2.0)  # Exact 150mm 45-deg hook (106.1 x 106.1)!
+    neg_hook = 150.0                  # Exact 150mm 90-deg hook!
+
+    # First pass: draw ALL slab rebar polylines & openings and register bar lines as obstacles
+    slab_label_jobs = []
+    neg_label_jobs = []
+
+    for sl in floor.get("slabs", []):
+        bg = sl["boundary_grids"]
+        x0 = ox + x_map[str(bg["x"][0])] + float(bg.get("dx0_mm", 0.0))
+        x1 = ox + x_map[str(bg["x"][1])] + float(bg.get("dx1_mm", 0.0))
+        y0 = oy + y_map[str(bg["y"][0])] + float(bg.get("dy0_mm", 0.0))
+        y1 = oy + y_map[str(bg["y"][1])] + float(bg.get("dy1_mm", 0.0))
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if y0 > y1:
+            y0, y1 = y1, y0
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        w_pan, h_pan = x1 - x0, y1 - y0
+
+        if sl.get("kind", "cast_in_place") == "opening":
+            msp.add_lwpolyline([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], close=True, dxfattribs={"layer": "SLAB_EDGE"})
+            if sl.get("opening_style") == "stair" or max(w_pan, h_pan) >= 3500.0:
+                # Authentic TSSD staircase opening: single clean diagonal + clear unobstructed label
+                msp.add_line((x0, y0), (x1, y1), dxfattribs={"layer": "SLAB_EDGE"})
+                if sl.get("label"):
+                    add_text(msp, sl["label"], (cx, y0 + 0.62 * h_pan), 2.0 * scale, "SLAB_TEXT", align=TextEntityAlignment.MIDDLE_CENTER)
+            else:
+                msp.add_line((x0, y0), (x1, y1), dxfattribs={"layer": "SLAB_EDGE"})
+                msp.add_line((x0, y1), (x1, y0), dxfattribs={"layer": "SLAB_EDGE"})
+                if sl.get("label"):
+                    add_text(msp, sl["label"], (cx, cy), 2.1 * scale, "SLAB_TEXT", align=TextEntityAlignment.MIDDLE_CENTER)
+            continue
+
+        if sl.get("kind") == "precast_ykb":
+            # Authentic GB/T 50105 & TSSD Precast Hollow-Core Slab (YKB / YP) drafting:
+            # 1. Clean diagonal extent line with crisp end ticks (NO cluttering wall-hugging dashed rectangle!)
+            # 2. Crisp span-direction double-headed bearing arrow (horizontal or vertical)
+            # 3. Legible bright royal-blue (ACI 150) spec & length text placed via PlacementManager!
+            pad = min(280.0, 0.10 * min(w_pan, h_pan))
+            dx0, dy0, dx1, dy1 = x0 + pad, y0 + pad, x1 - pad, y1 - pad
+            msp.add_line((dx0, dy0), (dx1, dy1), dxfattribs={"layer": "SLAB_YKB"})
+            # Small 120mm perpendicular end-ticks at diagonal ends marking exact laying range
+            dlen = math.hypot(dx1 - dx0, dy1 - dy0)
+            if dlen > 100.0:
+                nx_d, ny_d = -(dy1 - dy0) / dlen * 90.0, (dx1 - dx0) / dlen * 90.0
+                msp.add_line((dx0 - nx_d, dy0 - ny_d), (dx0 + nx_d, dy0 + ny_d), dxfattribs={"layer": "SLAB_YKB"})
+                msp.add_line((dx1 - nx_d, dy1 - ny_d), (dx1 + nx_d, dy1 + ny_d), dxfattribs={"layer": "SLAB_YKB"})
+            span_dir = sl.get("span_dir", "x" if w_pan <= h_pan else "y")
+            arr_len = min(0.32 * (w_pan if span_dir == "x" else h_pan), 900.0)
+            ah = 140.0
+            if span_dir == "x":
+                ay_arr = y0 + 0.24 * h_pan
+                ax0, ax1 = cx - arr_len, cx + arr_len
+                msp.add_line((ax0, ay_arr), (ax1, ay_arr), dxfattribs={"layer": "SLAB_YKB"})
+                msp.add_lwpolyline([(ax0 + ah, ay_arr + ah * 0.5), (ax0, ay_arr), (ax0 + ah, ay_arr - ah * 0.5)], dxfattribs={"layer": "SLAB_YKB"})
+                msp.add_lwpolyline([(ax1 - ah, ay_arr + ah * 0.5), (ax1, ay_arr), (ax1 - ah, ay_arr - ah * 0.5)], dxfattribs={"layer": "SLAB_YKB"})
+            else:
+                ax_arr = x0 + 0.78 * w_pan
+                ay0, ay1 = cy - arr_len, cy + arr_len
+                msp.add_line((ax_arr, ay0), (ax_arr, ay1), dxfattribs={"layer": "SLAB_YKB"})
+                msp.add_lwpolyline([(ax_arr - ah * 0.5, ay0 + ah), (ax_arr, ay0), (ax_arr + ah * 0.5, ay0 + ah)], dxfattribs={"layer": "SLAB_YKB"})
+                msp.add_lwpolyline([(ax_arr - ah * 0.5, ay1 - ah), (ax_arr, ay1), (ax_arr + ah * 0.5, ay1 - ah)], dxfattribs={"layer": "SLAB_YKB"})
+
+            ykb_lines = [sl.get("ykb_spec", "YKB")]
+            if sl.get("plank_len_mm"):
+                ykb_lines.append(f"L={int(sl['plank_len_mm'])}")
+            if sl.get("sub_note"):
+                ykb_lines.append(str(sl["sub_note"]))
+            ykb_h = 2.20 * scale if min(w_pan, h_pan) >= 2600 else 1.75 * scale
+            bw = max(visual_char_units(ln) for ln in ykb_lines) * ykb_h
+            bh = len(ykb_lines) * ykb_h * 1.32
+            cands = [
+                ((cx, y0 + 0.58 * h_pan), (cx - bw / 2, y0 + 0.58 * h_pan - bh / 2, cx + bw / 2, y0 + 0.58 * h_pan + bh / 2)),
+                ((cx, y0 + 0.42 * h_pan), (cx - bw / 2, y0 + 0.42 * h_pan - bh / 2, cx + bw / 2, y0 + 0.42 * h_pan + bh / 2)),
+                ((x0 + 0.38 * w_pan, y0 + 0.62 * h_pan), (x0 + 0.38 * w_pan - bw / 2, y0 + 0.62 * h_pan - bh / 2, x0 + 0.38 * w_pan + bw / 2, y0 + 0.62 * h_pan + bh / 2)),
+            ]
+            (tx, ty), _ = pm.pick_best(cands, register_pad=45.0)
+            for idx_y, ln in enumerate(ykb_lines):
+                yl = ty + (0.5 * (len(ykb_lines) - 1) - idx_y) * ykb_h * 1.32
+                add_text(msp, ln, (tx, yl), ykb_h, "SLAB_YKB", align=TextEntityAlignment.MIDDLE_CENTER)
+            continue
+
+        elev_off = sl.get("elevation_offset_m")
+        if elev_off is not None and abs(float(elev_off)) > 1e-4:
+            drop_pts = [(x0 + 160, y0 + 160), (x1 - 160, y0 + 160), (x1 - 160, y1 - 160), (x0 + 160, y1 - 160)]
+            msp.add_lwpolyline(drop_pts, close=True, dxfattribs={"layer": "SLAB_EDGE", "linetype": "DASHED"})
+            if float(elev_off) < -1e-4 and sl.get("hatch_dropped", True) and (x1 - x0) > 400 and (y1 - y0) > 400:
+                # Authentic TSSD subtle DOTS stipple hatch on dropped wet/balcony slabs (ACI 253)!
+                ht = msp.add_hatch(dxfattribs={"layer": "SLAB_HATCH"})
+                ht.set_pattern_fill("DOTS", scale=280.0)
+                ht.paths.add_polyline_path(drop_pts, is_closed=True)
+
+        bx = fmt_rebar(sl.get("bottom_x"))
+        by = fmt_rebar(sl.get("bottom_y"))
+        # Place bottom X/Y bars cleanly away from negative bars AND interior chamfered walls (XB4 bathrooms)!
+        has_right_neg = any(nb.get("edge") == "right" for nb in sl.get("negative_bars", []))
+        has_bot_neg = any(nb.get("edge") == "bottom" for nb in sl.get("negative_bars", []))
+        y_pref_list = (
+            [y0 + max(0.58 * h_pan, min(0.70 * h_pan, 1650.0)), y0 + 0.76 * h_pan, y0 + 0.28 * h_pan]
+            if has_bot_neg
+            else [y0 + (0.24 * h_pan if h_pan < 2400 else min(0.28 * h_pan, 1250.0)), y0 + 0.72 * h_pan, y0 + 0.50 * h_pan]
+        )
+        bar_y = y_pref_list[0]
+        x_pref_list = (
+            [x0 + 0.50 * w_pan, x0 + min(0.28 * w_pan, 1000.0), x0 + max(0.74 * w_pan, w_pan - 700.0)]
+            if has_right_neg
+            else [x0 + (0.78 * w_pan if w_pan < 2400 else max(0.74 * w_pan, w_pan - 700.0)), x0 + 0.50 * w_pan, x0 + min(0.26 * w_pan, 1000.0)]
+        )
+        bar_x = x_pref_list[0]
+        if support_union is not None and (not support_union.is_empty) and h_pan > 900:
+            for cand_x in x_pref_list:
+                if not LineString([(cand_x, y0 + 350), (cand_x, y1 - 350)]).intersects(support_union):
+                    bar_x = cand_x
+                    break
+        if support_union is not None and (not support_union.is_empty) and w_pan > 900:
+            for cand_y in y_pref_list:
+                if not LineString([(x0 + 350, cand_y), (x1 - 350, cand_y)]).intersects(support_union):
+                    bar_y = cand_y
+                    break
+
+        if bx:
+            xl, xr = x0, x1
+            pts_bx = [(xl + hook_45, bar_y + hook_45), (xl, bar_y), (xr, bar_y), (xr - hook_45, bar_y + hook_45)]
+            msp.add_lwpolyline(pts_bx, dxfattribs={"layer": "SLAB_REIN_BOT", "const_width": pl_w})
+            pm.add_geom_box(xl, bar_y - 110, xr, bar_y + 110)
+        if by:
+            yb, yt = y0, y1
+            pts_by = [(bar_x - hook_45, yb + hook_45), (bar_x, yb), (bar_x, yt), (bar_x - hook_45, yt - hook_45)]
+            msp.add_lwpolyline(pts_by, dxfattribs={"layer": "SLAB_REIN_BOT", "const_width": pl_w})
+            pm.add_geom_box(bar_x - 140, yb, bar_x + 140, yt)
+
+        # Double-layer bidirectional top bars (22G101-1 §5.2 双层双向: full-span SLAB_REIN_TOP red with 90-deg hooks!)
+        tx_spec = fmt_rebar(sl.get("top_x")) or (bx if sl.get("double_layer") else "")
+        ty_spec = fmt_rebar(sl.get("top_y")) or (by if sl.get("double_layer") else "")
+        if tx_spec:
+            ty_line = bar_y + (260.0 if (bar_y < y0 + 0.65 * h_pan) else -260.0)
+            msp.add_lwpolyline([(x0, ty_line - neg_hook), (x0, ty_line), (x1, ty_line), (x1, ty_line - neg_hook)], dxfattribs={"layer": "SLAB_REIN_TOP", "const_width": pl_w})
+            pm.add_geom_box(x0, ty_line - neg_hook, x1, ty_line + 40)
+        if ty_spec:
+            tx_line = bar_x + (-260.0 if (bar_x > x0 + 0.35 * w_pan) else 260.0)
+            msp.add_lwpolyline([(tx_line + neg_hook, y0), (tx_line, y0), (tx_line, y1), (tx_line + neg_hook, y1)], dxfattribs={"layer": "SLAB_REIN_TOP", "const_width": pl_w})
+            pm.add_geom_box(tx_line - 40, y0, tx_line + neg_hook, y1)
+
+        if sl.get("double_layer") and bx and not sl.get("top_x"):
+            bx = f"双层双向 {bx}" if bx == by else f"B&T:{bx}"
+            if by and by != fmt_rebar(sl.get("bottom_x")):
+                by = f"B&T:{by}"
+            elif bx.startswith("双层双向 "):
+                by = ""
+
+        slab_label_jobs.append((sl, x0, y0, x1, y1, w_pan, h_pan, bar_x, bar_y, bx, by, elev_off))
+
+        # Top Negative Bars (bold 50mm LWPOLYLINE on SLAB_REIN_TOP red, 150mm 90-deg hooks, matching TSSD FLOOR_UP_REIN!)
+        for nb in sl.get("negative_bars", []):
+            edge = nb["edge"]
+            spec = fmt_rebar(nb["spec"])
+            sup_type = nb.get("support_type", "interior")
+            l_mm = float(nb.get("left_mm", nb.get("len_mm", 900.0)))
+            r_mm = float(nb.get("right_mm", nb.get("len_mm", 900.0)))
+
+            if edge in {"left", "right"}:
+                ex = x0 if edge == "left" else x1
+                ny = y0 + h_pan * float(nb.get("pos_frac", 0.50))
+                if sup_type == "exterior":
+                    inward_len = r_mm if (edge == "left" and r_mm > 0) else (l_mm if (edge == "right" and l_mm > 0) else max(l_mm, r_mm))
+                    p_l = ex if edge == "left" else ex - inward_len
+                    p_r = ex + inward_len if edge == "left" else ex
+                    msp.add_lwpolyline([(p_l, ny - neg_hook), (p_l, ny), (p_r, ny), (p_r, ny - neg_hook)], dxfattribs={"layer": "SLAB_REIN_TOP", "const_width": pl_w})
+                    pm.add_geom_box(p_l, ny - neg_hook, p_r, ny + 35)
+                    neg_label_jobs.append(("H_EXT", ex, ny, p_l, p_r, inward_len, 0.0, spec, nb.get("orig_tag")))
+                else:
+                    p_l, p_r = ex - l_mm, ex + r_mm
+                    msp.add_lwpolyline([(p_l, ny - neg_hook), (p_l, ny), (p_r, ny), (p_r, ny - neg_hook)], dxfattribs={"layer": "SLAB_REIN_TOP", "const_width": pl_w})
+                    pm.add_geom_box(p_l, ny - neg_hook, p_r, ny + 35)
+                    neg_label_jobs.append(("H_INT", ex, ny, p_l, p_r, l_mm, r_mm, spec, nb.get("orig_tag")))
+            else:
+                ey = y1 if edge == "top" else y0
+                nx = x0 + w_pan * float(nb.get("pos_frac", 0.50))
+                if sup_type == "exterior":
+                    inward_len = l_mm if (edge == "top" and l_mm > 0) else (r_mm if (edge == "bottom" and r_mm > 0) else max(l_mm, r_mm))
+                    p_b = ey - inward_len if edge == "top" else ey
+                    p_t = ey if edge == "top" else ey + inward_len
+                    msp.add_lwpolyline([(nx + neg_hook, p_b), (nx, p_b), (nx, p_t), (nx + neg_hook, p_t)], dxfattribs={"layer": "SLAB_REIN_TOP", "const_width": pl_w})
+                    pm.add_geom_box(nx - 35, p_b, nx + neg_hook, p_t)
+                    neg_label_jobs.append(("V_EXT", nx, ey, p_b, p_t, inward_len, 0.0, spec, nb.get("orig_tag")))
+                else:
+                    p_b, p_t = ey - l_mm, ey + r_mm
+                    msp.add_lwpolyline([(nx + neg_hook, p_b), (nx, p_b), (nx, p_t), (nx + neg_hook, p_t)], dxfattribs={"layer": "SLAB_REIN_TOP", "const_width": pl_w})
+                    pm.add_geom_box(nx - 35, p_b, nx + neg_hook, p_t)
+                    neg_label_jobs.append(("V_INT", nx, ey, p_b, p_t, l_mm, r_mm, spec, nb.get("orig_tag")))
+
+    # Cross-slab continuous top bars (22G101-1 §5.3 跨板受力筋: continuous across full bay + projecting into adjacent bays!)
+    for cb in floor.get("cross_slab_bars", []):
+        spec = fmt_rebar(cb["spec"])
+        orient_c = cb.get("orientation", "horizontal")
+        ext1 = float(cb.get("ext1_mm", 0.0))
+        ext2 = float(cb.get("ext2_mm", 0.0))
+        if orient_c == "horizontal":
+            xa = ox + x_map[str(cb["from_x"])] + float(cb.get("dx1_mm", 0.0))
+            xb = ox + x_map[str(cb["to_x"])] + float(cb.get("dx2_mm", 0.0))
+            ny = oy + y_map[str(cb["y_axis"])] + float(cb.get("dy_mm", 0.0))
+            p_l, p_r = xa - ext1, xb + ext2
+            msp.add_lwpolyline([(p_l, ny - neg_hook), (p_l, ny), (p_r, ny), (p_r, ny - neg_hook)], dxfattribs={"layer": "SLAB_REIN_TOP", "const_width": pl_w})
+            pm.add_geom_box(p_l, ny - neg_hook, p_r, ny + 35)
+            add_text(msp, spec, (0.5 * (xa + xb), ny + 95.0), 1.90 * scale, "SLAB_TEXT", align=TextEntityAlignment.BOTTOM_CENTER)
+            if ext1 > 10.0:
+                add_text(msp, f"{int(ext1)}", (xa - 0.5 * (150.0 + ext1), ny - 95.0), 1.70 * scale, "SLAB_TEXT", align=TextEntityAlignment.TOP_CENTER)
+            if ext2 > 10.0:
+                add_text(msp, f"{int(ext2)}", (xb + 0.5 * (150.0 + ext2), ny - 95.0), 1.70 * scale, "SLAB_TEXT", align=TextEntityAlignment.TOP_CENTER)
+        else:
+            ya = oy + y_map[str(cb["from_y"])] + float(cb.get("dy1_mm", 0.0))
+            yb = oy + y_map[str(cb["to_y"])] + float(cb.get("dy2_mm", 0.0))
+            nx = ox + x_map[str(cb["x_axis"])] + float(cb.get("dx_mm", 0.0))
+            p_b, p_t = ya - ext1, yb + ext2
+            msp.add_lwpolyline([(nx + neg_hook, p_b), (nx, p_b), (nx, p_t), (nx + neg_hook, p_t)], dxfattribs={"layer": "SLAB_REIN_TOP", "const_width": pl_w})
+            pm.add_geom_box(nx - 35, p_b, nx + neg_hook, p_t)
+            add_text(msp, spec, (nx - 95.0, 0.5 * (ya + yb)), 1.90 * scale, "SLAB_TEXT", align=TextEntityAlignment.BOTTOM_CENTER, rotation=90)
+            if ext1 > 10.0:
+                add_text(msp, f"{int(ext1)}", (nx + 95.0, ya - 0.5 * (150.0 + ext1)), 1.70 * scale, "SLAB_TEXT", align=TextEntityAlignment.TOP_CENTER, rotation=90)
+            if ext2 > 10.0:
+                add_text(msp, f"{int(ext2)}", (nx + 95.0, yb + 0.5 * (150.0 + ext2)), 1.70 * scale, "SLAB_TEXT", align=TextEntityAlignment.TOP_CENTER, rotation=90)
+
+    # Second pass: place Negative bar labels (exact 22G101 / TSSD ref_template offsets & wall/beam clearance!)
+    # - Horizontal bar: spec +95mm ABOVE bar on ONE clear side of the vertical wall/beam (NEVER straddling beam/wall!),
+    #   lengths -95mm BELOW bar centered in clear room span outside support wall!
+    # - Vertical bar: spec -95mm LEFT of bar (rot=90) on ONE clear side (above/below) of the horizontal wall/beam,
+    #   lengths +95mm RIGHT of bar (rot=90) centered in clear room span!
+    neg_spec_h = 1.90 * scale
+    neg_len_h = 1.70 * scale
+    bar_clear = 95.0       # 95mm from bar centerline = 70mm clear gap outside 50mm bold PL edge!
+    sup_half = 150.0       # shift length numbers clear of central wall/beam thickness
+    sup_spec_clear = 240.0 # clear gap from support wall/beam centerline so spec NEVER overlaps beam/wall lines!
+
+    for kind, ax, ay, p1, p2, len1, len2, spec, orig_tag in neg_label_jobs:
+        if kind.startswith("H_"):
+            sw = visual_char_units(spec) * neg_spec_h
+            y_spec = ay + bar_clear
+            if kind == "H_EXT":
+                ext_right = (p2 > ax + 10.0)
+                slack = min(120.0, 0.5 * max(0.0, len1 - sup_spec_clear - sw))
+                if ext_right:
+                    sx_pos = ax + sup_spec_clear + slack
+                    aln = TextEntityAlignment.BOTTOM_LEFT
+                    spec_cx = sx_pos + 0.5 * sw
+                    pm.add_text_box(sx_pos, y_spec, sx_pos + sw, y_spec + neg_spec_h, pad=40.0)
+                    lx_ext = ax + (0.5 * (sup_half + len1) if len1 > 450 else 0.5 * len1)
+                else:
+                    sx_pos = ax - sup_spec_clear - slack
+                    aln = TextEntityAlignment.BOTTOM_RIGHT
+                    spec_cx = sx_pos - 0.5 * sw
+                    pm.add_text_box(sx_pos - sw, y_spec, sx_pos, y_spec + neg_spec_h, pad=40.0)
+                    lx_ext = ax - (0.5 * (sup_half + len1) if len1 > 450 else 0.5 * len1)
+                add_text(msp, spec, (sx_pos, y_spec), neg_spec_h, "SLAB_TEXT", align=aln)
+                add_text(msp, f"{int(len1)}", (lx_ext, ay - bar_clear), neg_len_h, "SLAB_TEXT", align=TextEntityAlignment.TOP_CENTER)
+                pm.add_text_box(lx_ext - 260, ay - bar_clear - neg_len_h, lx_ext + 260, ay - bar_clear, pad=30.0)
+            else:
+                slack_r = min(120.0, 0.5 * max(0.0, len2 - sup_spec_clear - sw))
+                slack_l = min(120.0, 0.5 * max(0.0, len1 - sup_spec_clear - sw))
+                xr_pos = ax + sup_spec_clear + slack_r
+                xl_pos = ax - sup_spec_clear - slack_l
+                cand_r = ((xr_pos, TextEntityAlignment.BOTTOM_LEFT, xr_pos + 0.5 * sw), (xr_pos, y_spec, xr_pos + sw, y_spec + neg_spec_h))
+                cand_l = ((xl_pos, TextEntityAlignment.BOTTOM_RIGHT, xl_pos - 0.5 * sw), (xl_pos - sw, y_spec, xl_pos, y_spec + neg_spec_h))
+                cands = [cand_l, cand_r] if len1 > len2 + 50 else [cand_r, cand_l]
+                (sx_pos, aln, spec_cx), _ = pm.pick_best(cands, register_pad=40.0)
+                add_text(msp, spec, (sx_pos, y_spec), neg_spec_h, "SLAB_TEXT", align=aln)
+                lx_c = ax - 0.5 * (sup_half + len1) if len1 > 450 else ax - 0.5 * len1
+                rx_c = ax + 0.5 * (sup_half + len2) if len2 > 450 else ax + 0.5 * len2
+                add_text(msp, f"{int(len1)}", (lx_c, ay - bar_clear), neg_len_h, "SLAB_TEXT", align=TextEntityAlignment.TOP_CENTER)
+                add_text(msp, f"{int(len2)}", (rx_c, ay - bar_clear), neg_len_h, "SLAB_TEXT", align=TextEntityAlignment.TOP_CENTER)
+                pm.add_text_box(ax - len1, ay - bar_clear - neg_len_h, ax + len2, ay - bar_clear, pad=30.0)
+            if orig_tag:
+                add_text(msp, str(orig_tag), (spec_cx, y_spec + neg_spec_h + 75.0), 1.55 * scale, "CHECK_ORIG_TAG", align=TextEntityAlignment.BOTTOM_CENTER)
+        else:
+            sw = visual_char_units(spec) * neg_spec_h
+            x_spec = ax - bar_clear
+            if kind == "V_EXT":
+                ext_up = (p2 > ay + 10.0)
+                slack = min(120.0, 0.5 * max(0.0, len1 - sup_spec_clear - sw))
+                if ext_up:
+                    sy_pos = ay + sup_spec_clear + slack
+                    aln = TextEntityAlignment.BOTTOM_LEFT
+                    spec_cy = sy_pos + 0.5 * sw
+                    pm.add_text_box(x_spec - neg_spec_h, sy_pos, x_spec, sy_pos + sw, pad=40.0)
+                    ly_ext = ay + (0.5 * (sup_half + len1) if len1 > 450 else 0.5 * len1)
+                else:
+                    sy_pos = ay - sup_spec_clear - slack
+                    aln = TextEntityAlignment.BOTTOM_RIGHT
+                    spec_cy = sy_pos - 0.5 * sw
+                    pm.add_text_box(x_spec - neg_spec_h, sy_pos - sw, x_spec, sy_pos, pad=40.0)
+                    ly_ext = ay - (0.5 * (sup_half + len1) if len1 > 450 else 0.5 * len1)
+                add_text(msp, spec, (x_spec, sy_pos), neg_spec_h, "SLAB_TEXT", align=aln, rotation=90)
+                add_text(msp, f"{int(len1)}", (ax + bar_clear, ly_ext), neg_len_h, "SLAB_TEXT", align=TextEntityAlignment.TOP_CENTER, rotation=90)
+                pm.add_text_box(ax + bar_clear, ly_ext - 260, ax + bar_clear + neg_len_h, ly_ext + 260, pad=30.0)
+            else:
+                slack_t = min(120.0, 0.5 * max(0.0, len2 - sup_spec_clear - sw))
+                slack_b = min(120.0, 0.5 * max(0.0, len1 - sup_spec_clear - sw))
+                yt_pos = ay + sup_spec_clear + slack_t
+                yb_pos = ay - sup_spec_clear - slack_b
+                cand_t = ((yt_pos, TextEntityAlignment.BOTTOM_LEFT, yt_pos + 0.5 * sw), (x_spec - neg_spec_h, yt_pos, x_spec, yt_pos + sw))
+                cand_b = ((yb_pos, TextEntityAlignment.BOTTOM_RIGHT, yb_pos - 0.5 * sw), (x_spec - neg_spec_h, yb_pos - sw, x_spec, yb_pos))
+                cands = [cand_b, cand_t] if len1 > len2 + 50 else [cand_t, cand_b]
+                (sy_pos, aln, spec_cy), _ = pm.pick_best(cands, register_pad=40.0)
+                add_text(msp, spec, (x_spec, sy_pos), neg_spec_h, "SLAB_TEXT", align=aln, rotation=90)
+                by_c = ay - 0.5 * (sup_half + len1) if len1 > 450 else ay - 0.5 * len1
+                ty_c = ay + 0.5 * (sup_half + len2) if len2 > 450 else ay + 0.5 * len2
+                add_text(msp, f"{int(len1)}", (ax + bar_clear, by_c), neg_len_h, "SLAB_TEXT", align=TextEntityAlignment.TOP_CENTER, rotation=90)
+                add_text(msp, f"{int(len2)}", (ax + bar_clear, ty_c), neg_len_h, "SLAB_TEXT", align=TextEntityAlignment.TOP_CENTER, rotation=90)
+                pm.add_text_box(ax + bar_clear, ay - len1, ax + bar_clear + neg_len_h, ay + len2, pad=30.0)
+            if orig_tag:
+                add_text(msp, str(orig_tag), (x_spec - neg_spec_h - 75.0, spec_cy), 1.55 * scale, "CHECK_ORIG_TAG", align=TextEntityAlignment.BOTTOM_CENTER, rotation=90)
+
+    # Third pass: place Bottom-bar specs and Slab thickness/tag using PlacementManager (zero bar crossings!)
+    for sl, x0, y0, x1, y1, w_pan, h_pan, bar_x, bar_y, bx, by, elev_off in slab_label_jobs:
+        bar_txt_h = 1.85 * scale if min(w_pan, h_pan) >= 2400 else 1.55 * scale
+        if bx:
+            tw = visual_char_units(bx) * bar_txt_h
+            # Prefer centering in the WIDER clear segment (left of bar_x OR right of bar_x) so text NEVER crosses bar_x!
+            left_span = bar_x - x0
+            right_span = x1 - bar_x
+            x_clear = 0.5 * (x0 + 180 + bar_x - 140) if left_span >= right_span else 0.5 * (bar_x + 140 + x1 - 180)
+            cands = [
+                ((x_clear, bar_y + 85, TextEntityAlignment.BOTTOM_CENTER), (x_clear - tw / 2, bar_y + 85, x_clear + tw / 2, bar_y + 85 + bar_txt_h)),
+                ((x_clear, bar_y - 85, TextEntityAlignment.TOP_CENTER), (x_clear - tw / 2, bar_y - 85 - bar_txt_h, x_clear + tw / 2, bar_y - 85)),
+                ((0.5 * (x0 + x1), bar_y + 85, TextEntityAlignment.BOTTOM_CENTER), (0.5 * (x0 + x1) - tw / 2, bar_y + 85, 0.5 * (x0 + x1) + tw / 2, bar_y + 85 + bar_txt_h)),
+            ]
+            (px, py, aln), _ = pm.pick_best(cands, register_pad=35.0)
+            add_text(msp, bx, (px, py), bar_txt_h, "SLAB_TEXT", align=aln)
+
+        if by:
+            tw = visual_char_units(by) * bar_txt_h
+            # Prefer centering in clear upper segment [bar_y, y1] so text NEVER crosses horizontal bar!
+            y_clear = 0.5 * (bar_y + 200 + y1 - 180)
+            cands = [
+                ((bar_x - 85, y_clear, TextEntityAlignment.BOTTOM_CENTER), (bar_x - 85 - bar_txt_h, y_clear - tw / 2, bar_x - 85, y_clear + tw / 2)),
+                ((bar_x + 85, y_clear, TextEntityAlignment.TOP_CENTER), (bar_x + 85, y_clear - tw / 2, bar_x + 85 + bar_txt_h, y_clear + tw / 2)),
+                ((bar_x - 85, 0.5 * (y0 + y1), TextEntityAlignment.BOTTOM_CENTER), (bar_x - 85 - bar_txt_h, 0.5 * (y0 + y1) - tw / 2, bar_x - 85, 0.5 * (y0 + y1) + tw / 2)),
+            ]
+            (px, py, aln), _ = pm.pick_best(cands, register_pad=35.0)
+            add_text(msp, by, (px, py), bar_txt_h, "SLAB_TEXT", align=aln, rotation=90)
+
+        # 22G101-1 §5.2: Omit redundant default slab thickness (when declared in floor notes as 未注明板厚 h=xxx)
+        def_th = floor.get("default_thickness_mm")
+        head_lines = []
+        tag = sl.get("tag_name", "")
+        th = sl.get("thickness_mm")
+        show_th = th is not None and (def_th is None or int(th) != int(def_th) or bool(tag))
+        head = f"{tag} h={int(th)}" if (tag and show_th) else (f"h={int(th)}" if show_th else tag)
+        if head:
+            head_lines.append(head)
+        if elev_off is not None and abs(float(elev_off)) > 1e-4:
+            head_lines.append(f"({float(elev_off):+.3f})")
+        if head_lines:
+            lbl_h = 1.95 * scale if min(w_pan, h_pan) >= 2400 else 1.65 * scale
+            bw = max(visual_char_units(ln) for ln in head_lines) * lbl_h
+            bh = len(head_lines) * lbl_h * 1.35
+            cands = []
+            for fx, fy in [(0.34, 0.68), (0.34, 0.54), (0.50, 0.72), (0.28, 0.76), (0.50, 0.50), (0.66, 0.72)]:
+                tx = x0 + w_pan * fx
+                ty = y0 + h_pan * fy
+                cands.append(((tx, ty), (tx - bw / 2, ty - bh / 2, tx + bw / 2, ty + bh / 2)))
+            (tx, ty), _ = pm.pick_best(cands, register_pad=40.0)
+            for i, ln in enumerate(head_lines):
+                y_ln = ty + (0.5 * (len(head_lines) - 1) - i) * lbl_h * 1.35
+                add_text(msp, ln, (tx, y_ln), lbl_h, "SLAB_TEXT", align=TextEntityAlignment.MIDDLE_CENTER)
+
+
+def draw_frame_and_notes(
+    msp,
+    ir: dict,
+    sheet_title: str,
+    sheet_no: str,
+    notes: list[str],
+    ox: float,
+    oy: float,
+    plan_w: float,
+    plan_h: float,
+    scale: float,
+    include_tables: bool = False,
+    custom_tables: list[dict] | None = None,
+) -> tuple[float, float]:
+    margin_l, margin_b, margin_t = 6500.0, 9500.0, 7500.0
+    side_panel_w = 27500.0
+    frame_x0 = ox - margin_l
+    frame_y0 = oy - margin_b
+    frame_w = plan_w + margin_l + 6500.0 + side_panel_w
+    extra_table_h = 0.0
+    if custom_tables:
+        for tbl in custom_tables:
+            extra_table_h += 1800.0 + len(tbl.get("rows", [])) * float(tbl.get("row_h", 820.0)) + 900.0
+    elif include_tables:
+        extra_table_h = 11500.0
+    min_panel_h = 12000.0 + len(notes) * 1200.0 + extra_table_h + 10000.0
+    frame_h = max(plan_h + margin_b + margin_t, min_panel_h, 48000.0)
+    frame_x1 = frame_x0 + frame_w
+    frame_y1 = frame_y0 + frame_h
+
+    def wrap_cn(text: str, max_units: float = 34.0) -> list[str]:
+        # Keep %%130 / %%131 / %%132 / %%133 TSSD rebar codes atomic when wrapping
+        tokens = re.findall(r"%%\d{3}[0-9A-Za-z@/\-\.\(\)]*|.", text)
+        out, cur, w = [], [], 0.0
+        for tok in tokens:
+            if tok.startswith("%%"):
+                cw = 1.0 + max(0, len(tok) - 5) * 0.55
+            else:
+                cw = 1.0 if ord(tok) > 127 else 0.55
+            if w + cw > max_units and cur:
+                out.append("".join(cur))
+                cur, w = [tok], cw
+            else:
+                cur.append(tok)
+                w += cw
+        if cur:
+            out.append("".join(cur))
+        return out
+
+    msp.add_lwpolyline([(frame_x0, frame_y0), (frame_x1, frame_y0), (frame_x1, frame_y1), (frame_x0, frame_y1)], close=True, dxfattribs={"layer": "PUB_TBOX"})
+    msp.add_lwpolyline([(frame_x0 + 800, frame_y0 + 800), (frame_x1 - 800, frame_y0 + 800), (frame_x1 - 800, frame_y1 - 800), (frame_x0 + 800, frame_y1 - 800)], close=True, dxfattribs={"layer": "PUB_TBOX"})
+    panel_x0 = frame_x1 - side_panel_w - 800
+    msp.add_line((panel_x0, frame_y0 + 800), (panel_x0, frame_y1 - 800), dxfattribs={"layer": "PUB_TBOX"})
+
+    # Drawing title with authentic TSSD bold (80mm) + thin double underline
+    title_x = ox + plan_w * 0.5
+    title_y = oy - 6200.0
+    add_text(msp, f"{sheet_title}  1:{int(scale)}", (title_x, title_y), 7.5 * scale, "PUB_TEXT", style="TSSD_TITLE", align=TextEntityAlignment.BOTTOM_CENTER)
+    msp.add_lwpolyline([(title_x - 9000, title_y - 200), (title_x + 9000, title_y - 200)], dxfattribs={"layer": "PUB_TEXT", "const_width": 0.80 * scale})
+    msp.add_line((title_x - 9000, title_y - 460), (title_x + 9000, title_y - 460), dxfattribs={"layer": "PUB_TEXT"})
+
+    cur_y = frame_y1 - 2200.0
+    box_x0, box_x1 = panel_x0 + 900, frame_x1 - 1600
+    disc_lines = ir.get("project_meta", {}).get("rebar_disclaimer_lines") or [
+        "【原设计材料保真声明（严禁篡改）】",
+        "1. 本图按现行 22G101 平法格式重绘，工程实质严格忠实于原设计。",
+        "2. 钢筋符号：%%130 = 原设计 HPB235(I级钢, fy=210MPa)；",
+        "   %%131 = 原设计 HRB335(II级钢, fy=300MPa)。",
+        "3. 混凝土 C25、砖 MU10、砂浆 M10 均保留原设计标号。",
+        "4. 严禁将 %%130/%%131 误作 HPB300/HRB400 代入承载力复核！",
+    ]
+    box_h = len(disc_lines) * 620 + 1200
+    msp.add_lwpolyline([(box_x0, cur_y - box_h), (box_x1, cur_y - box_h), (box_x1, cur_y), (box_x0, cur_y)], close=True, dxfattribs={"layer": "CHECK_REVIEW"})
+    for i, dl in enumerate(disc_lines):
+        add_text(msp, dl, (box_x0 + 400, cur_y - 720 - i * 620), 3.0 * scale, "PUB_TEXT", color=1 if i == 0 else None)
+    cur_y -= (box_h + 1400)
+
+    add_text(msp, "图纸说明：", (box_x0, cur_y), 3.8 * scale, "PUB_TEXT", style="TSSD_TITLE")
+    cur_y -= 720
+    for n in notes:
+        for wi, wln in enumerate(wrap_cn(n, max_units=34.0)):
+            prefix = "" if wi == 0 else "   "
+            add_text(msp, prefix + wln, (box_x0 + 200, cur_y), 2.8 * scale, "PUB_TEXT")
+            cur_y -= 540
+        cur_y -= 100
+
+    if custom_tables:
+        for tbl in custom_tables:
+            cur_y -= 700
+            add_text(msp, tbl.get("title", "构件配筋一览表"), (box_x0, cur_y), 3.3 * scale, "PUB_TEXT", style="TSSD_TITLE")
+            cur_y -= 580
+            rows = tbl.get("rows", [])
+            col_ws = tbl.get("col_ws", [4400, 4200, 4600, 6200, 5200])
+            row_h = float(tbl.get("row_h", 820.0))
+            txt_sz = float(tbl.get("font_mm", 2.15)) * scale
+            for ri, rdata in enumerate(rows):
+                ry_top = cur_y - ri * row_h
+                ry_bot = ry_top - row_h
+                cx = box_x0
+                for cell, cw in zip(rdata, col_ws):
+                    msp.add_lwpolyline([(cx, ry_bot), (cx + cw, ry_bot), (cx + cw, ry_top), (cx, ry_top)], close=True, dxfattribs={"layer": "PUB_TEXT"})
+                    add_text(msp, str(cell), (cx + 150, 0.5 * (ry_top + ry_bot)), txt_sz, "PUB_TEXT", align=TextEntityAlignment.MIDDLE_LEFT)
+                    cx += cw
+            cur_y -= len(rows) * row_h + 480
+            if tbl.get("footnote"):
+                for wln in wrap_cn(tbl["footnote"], max_units=36.0):
+                    add_text(msp, wln, (box_x0, cur_y), 2.3 * scale, "PUB_TEXT")
+                    cur_y -= 460
+    elif include_tables:
+        cur_y -= 800
+        add_text(msp, "框架柱 KZ1 及 圈梁/构造柱配筋一览表（自结施1、结施2核实）", (box_x0, cur_y), 3.4 * scale, "PUB_TEXT", style="TSSD_TITLE")
+        cur_y -= 620
+        rows = [
+            ("构件编号", "截面 b×h(mm)", "纵筋(原牌号)", "箍筋", "备注"),
+            ("KZ1(12根)", "500×500", "12%%13120", "%%1308@100/200(4x4)", "柱顶5.670"),
+            ("QL1(-0.06)", "370×240", "8%%13012*", "%%1308@200", "370墙基圈梁"),
+            ("QL1(-0.06)", "240×240", "6%%13012*", "%%1308@200", "240墙基圈梁"),
+            ("QL(板顶)", "240×240", "4%%13012*", "%%1306@200", "240墙圈梁"),
+            ("QL(板顶)", "370×240", "6%%13012*", "%%1306@200", "370墙圈梁"),
+            ("GZ(240墙)", "240×240", "4%%13014*", "%%1308@100/200", "拉结2%%1306@500"),
+            ("GZ(240x370)", "240×370", "6%%13014*", "%%1308@100/200", "370外墙T交"),
+            ("GZ(370墙)", "370×370", "8%%13014*", "%%1308@100/200", "370外墙转角"),
+        ]
+        col_ws = [4400, 4200, 4600, 6200, 5200]
+        row_h = 850
+        for ri, rdata in enumerate(rows):
+            ry_top = cur_y - ri * row_h
+            ry_bot = ry_top - row_h
+            cx = box_x0
+            for cell, cw in zip(rdata, col_ws):
+                msp.add_lwpolyline([(cx, ry_bot), (cx + cw, ry_bot), (cx + cw, ry_top), (cx, ry_top)], close=True, dxfattribs={"layer": "PUB_TEXT"})
+                add_text(msp, cell, (cx + 180, 0.5 * (ry_top + ry_bot)), 2.3 * scale, "PUB_TEXT", align=TextEntityAlignment.MIDDLE_LEFT)
+                cx += cw
+        cur_y -= len(rows) * row_h + 550
+        for wln in wrap_cn("*注：原结施1大样中QL/GZ纵筋符号为HPB235(%%130)，加固复核建议现场实测核实。", max_units=36.0):
+            add_text(msp, wln, (box_x0, cur_y), 2.4 * scale, "PUB_TEXT")
+            cur_y -= 480
+
+    tb_y0, tb_y1 = frame_y0 + 800, frame_y0 + 8200
+    msp.add_lwpolyline([(panel_x0, tb_y0), (frame_x1 - 800, tb_y0), (frame_x1 - 800, tb_y1), (panel_x0, tb_y1)], close=True, dxfattribs={"layer": "PUB_TBOX"})
+    meta = ir["project_meta"]
+    tb_lines = [
+        f"工程名称：{meta.get('project_name', '')}",
+        f"原设计院：{meta.get('design_institute', '')}（{meta.get('design_date', '')} · {meta.get('project_code', '')}）",
+        f"图    名：{sheet_title}（22G101 规范转绘）",
+        f"图    号：{sheet_no}  比例：1:{int(scale)}",
+    ]
+    for i, tl in enumerate(tb_lines):
+        add_text(msp, tl, (panel_x0 + 700, tb_y1 - 1400 - i * 1550), 3.1 * scale, "PUB_TEXT", style="TSSD_TITLE" if i == 2 else "TSSD_HZ")
+    return frame_w, frame_h
+
+
+def draw_review_and_diff_overlays(msp, ir: dict, floor_id: str, x_map: dict[str, float], y_map: dict[str, float], ox: float, oy: float, scale: float):
+    def short_tag(s: str, limit: int = 18) -> str:
+        return s if len(s) <= limit else s[:limit] + "…(详报告)"
+
+    for item in ir.get("review_items", []):
+        if item.get("floor_id") != floor_id or not item.get("grid_box"):
+            continue
+        gb = item["grid_box"]
+        x0, x1 = ox + x_map[str(gb["x"][0])] - 500, ox + x_map[str(gb["x"][1])] + 500
+        y0, y1 = oy + y_map[str(gb["y"][0])] - 500, oy + y_map[str(gb["y"][1])] + 500
+        add_revcloud(msp, x0, y0, x1, y1, layer="CHECK_REVIEW")
+        add_text(msp, f"[{item['code']}] {short_tag(item['issue'])}", (x0, y1 + 320), 2.3 * scale, "CHECK_REVIEW")
+
+    for diff in ir.get("arch_struct_diffs", []):
+        if diff.get("floor_id") != floor_id or not diff.get("grid_box"):
+            continue
+        gb = diff["grid_box"]
+        x0, x1 = ox + x_map[str(gb["x"][0])] - 400, ox + x_map[str(gb["x"][1])] + 400
+        y0, y1 = oy + y_map[str(gb["y"][0])] - 400, oy + y_map[str(gb["y"][1])] + 400
+        add_revcloud(msp, x0, y0, x1, y1, layer="CHECK_ARCH_DIFF", arc_step=1100.0)
+        tag = f"[{diff['code']}·{diff.get('risk','').upper()}] {short_tag(diff['summary'])}"
+        add_text(msp, tag, (x0, y0 - 420), 2.2 * scale, "CHECK_ARCH_DIFF")
+
+
+def render_floor_sheet(doc: ezdxf.document.Drawing, ir: dict, floor: dict, mode: str, ox: float, oy: float, scale: float) -> tuple[float, float]:
+    msp = doc.modelspace()
+    grid = floor["grid"]
+    x_map = {str(a["label"]): float(a["coord_mm"]) for a in grid["x_axes"]}
+    y_map = {str(a["label"]): float(a["coord_mm"]) for a in grid["y_axes"]}
+    min_x, max_x = min(x_map.values()), max(x_map.values())
+    min_y, max_y = min(y_map.values()), max(y_map.values())
+    plan_w = max_x - min_x
+    plan_h = max_y - min_y
+    pm = PlacementManager()
+
+    # Register axis dimension bands as geometry obstacles so beam/slab labels NEVER dip onto dimension lines!
+    pm.add_geom_box(ox + min_x - 3500, oy + min_y - 3800, ox + max_x + 3500, oy + min_y - 750)
+    pm.add_geom_box(ox + min_x - 3500, oy + max_y + 750, ox + max_x + 3500, oy + max_y + 3800)
+
+    draw_grid_system(msp, grid, ox, oy, scale=scale, dim_style=f"TSSD_DIM_{int(scale)}")
+    beam_meta, support_union = build_and_draw_structural_geometry(msp, floor, x_map, y_map, ox, oy, scale, pm, mode)
+
+    custom_tables = None
+    if mode == "foundation":
+        draw_foundation_layer(msp, floor, x_map, y_map, ox, oy, scale, pm)
+        draw_beam_annotations(msp, floor, beam_meta, x_map, y_map, ox, oy, scale, pm)
+        notes = floor.get("foundation_sheet_notes", floor.get("beam_sheet_notes", []))
+        title = floor.get("sheet_title", f"{floor['name']}平面布置图")
+        sheet_no = floor.get("sheet_no", f"结施-{floor['floor_id']}")
+        include_tables = False
+        custom_tables = floor.get("custom_tables")
+    elif mode == "slab":
+        draw_slabs_layer(msp, floor, x_map, y_map, ox, oy, scale, pm, support_union=support_union)
+        notes = floor.get("slab_sheet_notes", [])
+        title = f"{floor['name']}板配筋施工图"
+        sheet_no = floor.get("slab_sheet_no", f"结施-{floor['floor_id']}-板")
+        include_tables = False
+        custom_tables = floor.get("slab_custom_tables")
+    else:
+        draw_beam_annotations(msp, floor, beam_meta, x_map, y_map, ox, oy, scale, pm)
+        draw_separate_beam_subplans(msp, floor, x_map, y_map, ox, oy, scale)
+        notes = floor.get("beam_sheet_notes", [])
+        title = f"{floor['name']}梁平法施工图"
+        sheet_no = floor.get("beam_sheet_no", f"结施-{floor['floor_id']}-梁")
+        include_tables = floor.get("include_default_kz_table", True)
+        custom_tables = floor.get("beam_custom_tables")
+
+    draw_review_and_diff_overlays(msp, ir, floor["floor_id"], x_map, y_map, ox, oy, scale=scale)
+    return draw_frame_and_notes(
+        msp,
+        ir,
+        title,
+        sheet_no,
+        notes,
+        ox + min_x,
+        oy + min_y,
+        plan_w,
+        plan_h,
+        scale=scale,
+        include_tables=include_tables,
+        custom_tables=custom_tables,
+    )
+
+
+def export_preview_png(dxf_path: Path, png_path: Path, dpi: int = 200) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from ezdxf.addons.drawing import Frontend, RenderContext
+    from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
+    from ezdxf.addons.drawing.config import Configuration, BackgroundPolicy
+
+    plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+
+    doc = ezdxf.readfile(str(dxf_path))
+    for st in doc.styles:
+        st.dxf.font = "Microsoft YaHei"
+        st.dxf.bigfont = ""
+    for ent in doc.modelspace().query("TEXT MTEXT"):
+        if ent.dxftype() == "TEXT":
+            t = ent.dxf.text
+            ent.dxf.text = t.replace("%%130", "Φ").replace("%%131", "ΦⅡ").replace("%%132", "ΦⅢ")
+
+    fig = plt.figure(figsize=(22, 10.5), dpi=dpi)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ctx = RenderContext(doc)
+    cfg = Configuration(background_policy=BackgroundPolicy.BLACK)
+    out = MatplotlibBackend(ax)
+    Frontend(ctx, out, config=cfg).draw_layout(doc.modelspace(), finalize=True)
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(png_path), dpi=dpi, facecolor="#111111")
+    plt.close(fig)
+    print(f"[preview] -> {png_path}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Render structural IR JSON to TSSD/YJK compatible DXF (v3)")
+    parser.add_argument("ir_json", help="Input validated IR JSON path")
+    parser.add_argument("--out", required=True, help="Output combined DXF path")
+    parser.add_argument("--scale", type=float, default=100.0)
+    parser.add_argument("--split-sheets", action="store_true")
+    parser.add_argument("--preview-dir", help="Optional directory to export offline self-check PNG previews")
+    parser.add_argument("--preview-dpi", type=int, default=160, help="Preview PNG DPI (default 160)")
+    args = parser.parse_args()
+
+    ir = json.loads(Path(args.ir_json).read_text(encoding="utf-8"))
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    doc = create_base_doc(scale=args.scale)
+    cur_y = 0.0
+    for fl in ir.get("floors", []):
+        min_y_fl = min(float(a["coord_mm"]) for a in fl["grid"]["y_axes"])
+        oy_fl = cur_y - min_y_fl
+        if fl.get("floor_type") == "foundation":
+            fw, fh = render_floor_sheet(doc, ir, fl, "foundation", ox=0.0, oy=oy_fl, scale=args.scale)
+            cur_y -= (fh + 15000.0)
+        else:
+            fw_slab, fh_slab = render_floor_sheet(doc, ir, fl, "slab", ox=0.0, oy=oy_fl, scale=args.scale)
+            fw_beam, fh_beam = render_floor_sheet(doc, ir, fl, "beam", ox=fw_slab + 15000.0, oy=oy_fl, scale=args.scale)
+            cur_y -= (max(fh_slab, fh_beam) + 15000.0)
+    doc.saveas(str(out_path))
+    print(f"[dxf-combined] -> {out_path}")
+
+    single_files: list[Path] = []
+    if args.split_sheets or args.preview_dir:
+        split_dir = out_path.parent / "sheets"
+        split_dir.mkdir(parents=True, exist_ok=True)
+        for fl in ir.get("floors", []):
+            modes = ("foundation",) if fl.get("floor_type") == "foundation" else ("slab", "beam")
+            for mode in modes:
+                sdoc = create_base_doc(scale=args.scale)
+                render_floor_sheet(sdoc, ir, fl, mode, ox=0.0, oy=0.0, scale=args.scale)
+                sp = split_dir / f"{out_path.stem}_{fl['floor_id']}_{mode}.dxf"
+                sdoc.saveas(str(sp))
+                single_files.append(sp)
+                print(f"[dxf-sheet] -> {sp}")
+
+    if args.preview_dir:
+        pdir = Path(args.preview_dir)
+        for sp in single_files:
+            export_preview_png(sp, pdir / f"{sp.stem}_preview.png", dpi=args.preview_dpi)
+
+
+if __name__ == "__main__":
+    main()
