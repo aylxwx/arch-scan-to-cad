@@ -3,9 +3,9 @@
 > 切换设备后，新会话先读本文件和 `docs/decisions.md`，即可恢复上下文。
 
 ## 当前状态
-- **当前阶段**：**三大跨年代真实医院老图案例（`simple01` 2003 15 图 v3 · `simple03` 1994 17 图 v3 · `simple02` 1990 24 图 v4 = 合计 56 张标准 `22G101` + TSSD 施工图 + 3 份全楼 P1.5 审计报告）已全部升级至设计师锁定的「全梁统一双向打断贯通原生 `LINE` 引擎 + 外围/走道框架梁外皮齐柱外皮精确偏心 + `BEAM_OUTSIDE_COLUMN` 硬门禁」并全量零误差通过！同步固化 `ADR-011` 与仓库 Skill 规则库！**
+- **当前阶段**：**四大跨年代真实老图案例（`simple01` 2003 15 图 v3 · `simple03` 1994 17 图 v3 · `simple02` 1990 24 图 v4 · `simple04` 1991 手机实拍 7 图 v1 = 合计 63 张标准 `22G101` + TSSD 施工图 + 4 份全楼 P1.5 审计报告）已全部高质量完成并获实图验收！同步固化 `ADR-012`（手机实拍去影/单应性叠图、`free_edges` 自由边板边线、`bad_shx=0` 问号根除门禁与 `22G101-1 §4.2.4`）至仓库 Skill 与规范文档！**
 - **最后更新**：2026-12-02
-- **当前目标**：请设计师在 AutoCAD + 探索者 TSSD 中复验新版全楼交付（**`outputs/simple02/simple02_FULL_22G101_v4.dxf`**，全楼 13 层 24 图含外围/走道边梁齐柱外皮偏心与双向打断梁线；及 `simple03_FULL_22G101_v3.dxf`、`simple01_FULL_22G101_v3.dxf`），并执行 Git 跨设备提交。
+- **当前目标**：完成本阶段代码与 Skill 文档的 Git 跨设备提交推送，准备迎接下一阶段任务（新复杂工程接入或 Phase 4 / P2 YJK 导图接口探索）。
 
 ---
 
@@ -65,26 +65,28 @@
   - 升级 `scripts/render_dxf.py` 新增「次梁/悬挑边梁端点自动吸附偏心主梁真实中心线」与续跨段 `hide_label` 支持；升级 `scripts/validate_ir.py` 新增 **`BEAM_OUTSIDE_COLUMN`（`FRAME_BEAM_COL_CONTAINED_OK`）** 硬门禁；
   - 交付 **`outputs/simple02/simple02_FULL_22G101_v4.dxf`**（含 24 张分图），全量通过 `validate_ir.py` **`0 Errors`**、**`25/25` DXF ALL PASS**（`in_col=0, in_beam=0, dup_obs=0, non_line=0, bad_w=0, unclosed=0`）与 7 组角柱/走道/楼梯间/基础/机房放大图视觉核验，并固化入 `ADR-011` 与 Skill 第 10 节。
 
+- [x] **Phase 3.4 `ADR-012` 手机实拍高难度老图突破：`simple04`（案例 D · 1991 3 层全现浇 RC 框架大悬挑洗衣房/浴室）全楼 4 层 7 图完整交付与经验固化**：
+  - 全套 17 页 25MP 结构 + 6 页 12MP 建筑手机实拍图（零缺页）经 LAB 背景除法去阴影增强 + 2x 局部精读与 4 角柱心透视单应性叠图校核，精准还原倒 T 形柱下条基（`TJ1/TJ2/TJ3` + `JZL1/1a/2/6` + `DJp1(ZJ1)` + `JL3/4/5`）、全高 3.30m 南侧无柱大悬挑（`LL1/LL2/LL5/LL6/LL7/LL9/LL10`）、室外楼梯（`TB1/TB2/TL/TZ`）、三层重载水箱间（`L6/L7/L8/双L9` + `KL2` 三道吊筋 + 跨板筋）与 2% 坡上人屋面；以 `E~F` 跨 `L=3025 vs 3030`（5mm 差）与 `TL=1750mm` 毫米级自洽互证 `KL1(-5mm)`/`LL2(-30mm)` 偏心；
+  - 响应 AutoCAD 实图审图意见，升级 `scripts/render_dxf.py` 新增 **三面支承自由边板边线（`free_edges`）**、**`stair_flight` 室外梯段**、**`hatch_wet` 湿区点填** 与 **SHX 安全字符净化器（`sanitize_shx_text`，彻底根治 `①~⑥` 在 AutoCAD 大字体中显示 `?` 问号问题）**；
+  - 交付全楼 4 层 7 张标准图（`outputs/simple04/simple04_FULL_22G101_v1.dxf` + 7 张 `(0,0)` 独立分图）与全楼纯 A 类（30 年 · 旧标号 `200#`/`3号钢`/`16锰钢` 从严口径）P1.5 报告（10 项 `S04-DIFF-01~10`，含捕获 `结施 13` 全部三层 `LL2/LL6/LL10` `B~C` 跨同源误标 `3300 vs 3900`、场地防空洞、300mm 梁宽单排 `5Φ25` 净距不足、浴室 10mm 找坡冲突、水箱间/仓库荷载缺位与竣工手写变更），全量通过 `validate_ir.py` `0 Errors` 与 **`8/8` DXF ALL PASS**（新增 `bad_shx=0` 十项门禁）并同步固化入 `ADR-012` 与仓库 Skill。
+
 ---
 
 ## 下一步待办（Next Up）
 - [x] **Git 跨设备提交与仓库公开**：完成文档案例名称脱敏、历史清理及 `ADR-010`/`ADR-011`、Skill/规范固化、全梁双向打断 `LINE` 引擎同步，并将仓库设为 GitHub 公开库
-- [ ] **Git 提交本次梁柱偏心联动引擎升级**：提交 `scripts/render_dxf.py`、`scripts/validate_ir.py`、`autocad-tssd-pitfalls.md`、`docs/decisions.md` 与 `docs/progress.md`
-- [ ] **终审与下一阶段方向确认**：待设计师在 AutoCAD + TSSD 中复验 **`simple02 v4`** 交付后，启动 **Phase 4（新工程接入测试或 P2 YJK 导图衔接）**
+- [x] **`simple04` 手机实拍老图全楼 7 图验收与 `ADR-012` Skill 固化**：完成 `free_edges`、`bad_shx=0`、手机实拍去影/单应性工作流沉淀并准备 Git 提交推送
+- [ ] **Phase 4 下一阶段方向**：接入新复杂结构案例（如剪力墙/框剪/复杂加层改造）或启动 P2 盈建科 YJK 导图衔接
 
 ---
 
 ## 交接备忘（Handoff Notes）
 - 远程仓库地址：`https://github.com/aylxwx/arch-scan-to-cad.git`
 - 运行环境：项目根目录 `.venv`（`pip install -r requirements.txt`，含 `shapely>=2.0.0`），全脚本零硬编码绝对路径。
-- 本地三大真实医院案例全楼最新验收产物（合计 **56 张标准 `22G101` + TSSD 施工图**，均位于被 `.gitignore` 忽略的 `outputs/`）：
-  - **`simple01`（2003 · 案例 A 医院，全楼 8 层 15 图 `v3`）**：`outputs/simple01/simple01_FULL_22G101_v3.dxf`、`simple01_FULL_report.html`
-  - **`simple03`（1994 · 案例 C 医院，全楼 9 层 17 图 `v3`，含 `22G101-3` 基础平法与双向打断梁线）**：`outputs/simple03/simple03_FULL_22G101_v3.dxf`、`outputs/simple03/sheets/simple03_FULL_22G101_v3_*.dxf`、`simple03_FULL_report.html`
-  - **`simple02`（1990 · 案例 B 医院，全楼 13 层 24 图 `v4`，含 221 桩、附房、逐段柱偏心、外围/走道边梁齐柱外皮偏心与双向打断梁线）**：
-    - 全楼 24 图总装配 DXF：`outputs/simple02/simple02_FULL_22G101_v4.dxf`
-    - 24 张 `(0,0)` 原点独立分图：`outputs/simple02/sheets/simple02_FULL_22G101_v4_*.dxf`（`PILE`, `FND`, `2F~9F`, `RF`, `MR10`, `MR11`）
-    - A 类（附 B 类对比）全楼 P1.5 缺页与建结审计报告：`outputs/simple02/simple02_FULL_report.html` & `.md`
-    - 结构语义 IR 与硬校验：`outputs/simple02/simple02_full_ir.json` & `full_validation_report.json`
+- 本地四大真实案例全楼最新验收产物（合计 **63 张标准 `22G101` + TSSD 施工图**，均位于被 `.gitignore` 忽略的 `outputs/`）：
+  - **`simple01`（2003 · 案例 A，全楼 8 层 15 图 `v3`）**：`outputs/simple01/simple01_FULL_22G101_v3.dxf`、`simple01_FULL_report.html`
+  - **`simple03`（1994 · 案例 C，全楼 9 层 17 图 `v3`，含 `22G101-3` 基础平法与双向打断梁线）**：`outputs/simple03/simple03_FULL_22G101_v3.dxf`、`simple03_FULL_report.html`
+  - **`simple02`（1990 · 案例 B，全楼 13 层 24 图 `v4`，含 221 桩、附房、梁柱外皮齐平偏心与双向打断梁线）**：`outputs/simple02/simple02_FULL_22G101_v4.dxf`、`simple02_FULL_report.html`
+  - **`simple04`（1991 · 案例 D 手机实拍，全楼 4 层 7 图 `v1`，含倒 T 条基、3.3m 大悬挑、室外梯、自由边板边线与 `bad_shx=0`）**：`outputs/simple04/simple04_FULL_22G101_v1.dxf`、`outputs/simple04/sheets/simple04_FULL_22G101_v1_*.dxf`、`simple04_FULL_report.html` & `.md`
 
 ---
 
@@ -103,3 +105,4 @@
 | 2026-12-02 | 响应实图复审，落地 **`ADR-011`**：升级 `22G101-3` 基础平法/最宽底线/`PUB_DIM` 规则、重写「全梁统一双向打断原生 `LINE` 引擎」（零跨口隔线/零穿柱/零重线盖帽）与逐段柱偏心 `TSSD_CDIM_100`，并完成三大真实医院案例全楼 **`v3`** 收官交付（**`simple01` 15 图 + `simple03` 17 图 + `simple02` 24 图 = 56 张施工图、`59/59` DXF 零误差通过！**） |
 | 2026-12-02 | 完成全仓案例名称脱敏、历史清理并正式切换为 GitHub 公开仓库 |
 | 2026-12-02 | 落地框架梁-柱外皮齐平偏心（`simple02 v4` `25/25` PASS）、次梁自动吸附与 `BEAM_OUTSIDE_COLUMN` 硬门禁，并全量同步固化入仓库 Skill（`SKILL.md` + `autocad-tssd-pitfalls.md` 第 10~11 节）与 `cad-ezdxf-tssd-spec.md` |
+| 2026-12-02 | 攻克手机实拍高难度老图 **`simple04`（案例 D · 1991 全楼 4 层 7 图 + 纯 A 类 P1.5 10 项审计报告）**，落地 `ADR-012`（`free_edges` 自由边板边线、`stair_flight`、`hatch_wet`、SHX 安全转译 `bad_shx=0` 门禁与 4 点透视单应性校核），`8/8` DXF 全绿通过并同步固化至仓库 Skill |

@@ -191,6 +191,19 @@ def create_base_doc(scale: float = 100.0) -> ezdxf.document.Drawing:
     return doc
 
 
+SHX_SAFE_MAP = str.maketrans({
+    "①": "(1)", "②": "(2)", "③": "(3)", "④": "(4)", "⑤": "(5)",
+    "⑥": "(6)", "⑦": "(7)", "⑧": "(8)", "⑨": "(9)", "⑩": "(10)",
+    "→": "~", "←": "~", "↔": "-", "≈": "~", "≤": "<=", "≥": ">=",
+    "·": ".", "γ": "r",
+})
+
+
+def sanitize_shx_text(text: str) -> str:
+    """Replace Unicode symbols missing from AutoCAD SHX bigfonts (tssdeng.shx+hztxt.shx) that render as '?'."""
+    return str(text).translate(SHX_SAFE_MAP)
+
+
 def add_text(
     msp,
     text: str,
@@ -213,6 +226,7 @@ def add_text(
     labels straight onto rebar lines. Computing the exact baseline (x, y) in pure (0,0) mode
     guarantees 100% pixel-identical placement in AutoCAD, TSSD, ZWCAD, and matplotlib!
     """
+    text = sanitize_shx_text(text)
     px, py = float(pos[0]), float(pos[1])
     tw = visual_char_units(text) * height * (width_factor / 0.7)
 
@@ -1798,6 +1812,52 @@ def draw_slabs_layer(msp, floor: dict, x_map: dict[str, float], y_map: dict[str,
                     add_text(msp, sl["label"], (cx, cy), 2.1 * scale, "SLAB_TEXT", align=TextEntityAlignment.MIDDLE_CENTER)
             continue
 
+        if sl.get("kind") == "stair_flight":
+            # Authentic TSSD exterior/interior stair flight (outline + crisp treads + up-arrow + label)
+            msp.add_lwpolyline([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], close=True, dxfattribs={"layer": "SLAB_EDGE"})
+            tread_mm = float(sl.get("tread_mm", 280.0))
+            run_dir = str(sl.get("run_dir", "x"))
+            ls_mm = float(sl.get("landing_start_mm", 0.0))
+            le_mm = float(sl.get("landing_end_mm", 0.0))
+            if run_dir == "x":
+                tx_s, tx_e = x0 + ls_mm, x1 - le_mm
+                n_tr = max(1, int(round((tx_e - tx_s) / max(tread_mm, 50.0))))
+                for kt in range(1, n_tr):
+                    tx_k = tx_s + kt * (tx_e - tx_s) / n_tr
+                    msp.add_line((tx_k, y0), (tx_k, y1), dxfattribs={"layer": "SLAB_EDGE"})
+                if le_mm > 50.0:
+                    msp.add_line((tx_e, y0), (tx_e, y1), dxfattribs={"layer": "SLAB_EDGE"})
+                if ls_mm > 50.0:
+                    msp.add_line((tx_s, y0), (tx_s, y1), dxfattribs={"layer": "SLAB_EDGE"})
+                # Ascending direction arrow along centerline
+                ay_m = cy
+                ax_a, ax_b = x0 + 180.0, x1 - 180.0
+                if sl.get("reverse_arrow"):
+                    ax_a, ax_b = ax_b, ax_a
+                msp.add_line((ax_a, ay_m), (ax_b, ay_m), dxfattribs={"layer": "SLAB_TEXT"})
+                sgn = 1.0 if ax_b >= ax_a else -1.0
+                msp.add_lwpolyline([(ax_b - sgn * 160.0, ay_m + 85.0), (ax_b, ay_m), (ax_b - sgn * 160.0, ay_m - 85.0)], dxfattribs={"layer": "SLAB_TEXT"})
+            else:
+                ty_s, ty_e = y0 + ls_mm, y1 - le_mm
+                n_tr = max(1, int(round((ty_e - ty_s) / max(tread_mm, 50.0))))
+                for kt in range(1, n_tr):
+                    ty_k = ty_s + kt * (ty_e - ty_s) / n_tr
+                    msp.add_line((x0, ty_k), (x1, ty_k), dxfattribs={"layer": "SLAB_EDGE"})
+                ax_m = cx
+                ay_a, ay_b = y0 + 180.0, y1 - 180.0
+                if sl.get("reverse_arrow"):
+                    ay_a, ay_b = ay_b, ay_a
+                msp.add_line((ax_m, ay_a), (ax_m, ay_b), dxfattribs={"layer": "SLAB_TEXT"})
+                sgn = 1.0 if ay_b >= ay_a else -1.0
+                msp.add_lwpolyline([(ax_m - 85.0, ay_b - sgn * 160.0), (ax_m, ay_b), (ax_m + 85.0, ay_b - sgn * 160.0)], dxfattribs={"layer": "SLAB_TEXT"})
+            if sl.get("label"):
+                st_h = 1.65 * scale
+                # Place stair flight label cleanly inside flight (slightly below centerline) so it never collides with top dim lines!
+                lbl_pos = (cx, y0 + 0.25 * h_pan) if sl.get("label_inside", True) else (cx, y1 + 160.0)
+                add_text(msp, sl["label"], lbl_pos, st_h, "SLAB_TEXT", align=TextEntityAlignment.MIDDLE_CENTER)
+            pm.add_geom_box(x0, y0, x1, y1 + 120.0)
+            continue
+
         if sl.get("kind") == "precast_ykb":
             # Authentic GB/T 50105 & TSSD Precast Hollow-Core Slab (YKB / YP) drafting:
             # 1. Clean diagonal extent line with crisp end ticks (NO cluttering wall-hugging dashed rectangle!)
@@ -1833,7 +1893,7 @@ def draw_slabs_layer(msp, floor: dict, x_map: dict[str, float], y_map: dict[str,
                 ykb_lines.append(f"L={int(sl['plank_len_mm'])}")
             if sl.get("sub_note"):
                 ykb_lines.append(str(sl["sub_note"]))
-            ykb_h = 2.20 * scale if min(w_pan, h_pan) >= 2600 else 1.75 * scale
+            ykb_h = 2.15 * scale if min(w_pan, h_pan) >= 2600 else (1.35 * scale if min(w_pan, h_pan) < 2000 else 1.70 * scale)
             bw = max(visual_char_units(ln) for ln in ykb_lines) * ykb_h
             bh = len(ykb_lines) * ykb_h * 1.32
             cands = [
@@ -1848,11 +1908,25 @@ def draw_slabs_layer(msp, floor: dict, x_map: dict[str, float], y_map: dict[str,
             continue
 
         elev_off = sl.get("elevation_offset_m")
-        if elev_off is not None and abs(float(elev_off)) > 1e-4:
+        # Draw explicit continuous free-edge slab boundary line (e.g. 3-sided cantilevered landing/balcony/eave with no edge beam!)
+        for fe in sl.get("free_edges", []):
+            fe_ext0 = float(sl.get("free_edge_ext0_mm", 0.0))
+            fe_ext1 = float(sl.get("free_edge_ext1_mm", 0.0))
+            if fe == "top":
+                msp.add_line((x0 - fe_ext0, y1), (x1 + fe_ext1, y1), dxfattribs={"layer": "SLAB_EDGE"})
+            elif fe == "bottom":
+                msp.add_line((x0 - fe_ext0, y0), (x1 + fe_ext1, y0), dxfattribs={"layer": "SLAB_EDGE"})
+            elif fe == "left":
+                msp.add_line((x0, y0 - fe_ext0), (x0, y1 + fe_ext1), dxfattribs={"layer": "SLAB_EDGE"})
+            elif fe == "right":
+                msp.add_line((x1, y0 - fe_ext0), (x1, y1 + fe_ext1), dxfattribs={"layer": "SLAB_EDGE"})
+        is_drop_or_wet = (elev_off is not None and abs(float(elev_off)) > 1e-4) or bool(sl.get("hatch_wet", False))
+        if is_drop_or_wet:
             drop_pts = [(x0 + 160, y0 + 160), (x1 - 160, y0 + 160), (x1 - 160, y1 - 160), (x0 + 160, y1 - 160)]
-            msp.add_lwpolyline(drop_pts, close=True, dxfattribs={"layer": "SLAB_EDGE", "linetype": "DASHED"})
-            if float(elev_off) < -1e-4 and sl.get("hatch_dropped", True) and (x1 - x0) > 400 and (y1 - y0) > 400:
-                # Authentic TSSD subtle DOTS stipple hatch on dropped wet/balcony slabs (ACI 253)!
+            if elev_off is not None and abs(float(elev_off)) > 1e-4:
+                msp.add_lwpolyline(drop_pts, close=True, dxfattribs={"layer": "SLAB_EDGE", "linetype": "DASHED"})
+            if ((elev_off is not None and float(elev_off) < -1e-4) or bool(sl.get("hatch_wet", False))) and sl.get("hatch_dropped", True) and (x1 - x0) > 400 and (y1 - y0) > 400:
+                # Authentic TSSD subtle DOTS stipple hatch on dropped / wet CIP slabs (ACI 253)!
                 ht = msp.add_hatch(dxfattribs={"layer": "SLAB_HATCH"})
                 ht.set_pattern_fill("DOTS", scale=280.0)
                 ht.paths.add_polyline_path(drop_pts, is_closed=True)
@@ -2344,6 +2418,38 @@ def render_floor_sheet(doc: ezdxf.document.Drawing, ir: dict, floor: dict, mode:
     else:
         draw_beam_annotations(msp, floor, beam_meta, x_map, y_map, ox, oy, scale, pm)
         draw_separate_beam_subplans(msp, floor, x_map, y_map, ox, oy, scale)
+        # Render exterior stair flight outlines lightly on beam sheet when flagged show_on_beam=True
+        for sl in floor.get("slabs", []):
+            if sl.get("kind") == "stair_flight" and sl.get("show_on_beam", False):
+                bg = sl["boundary_grids"]
+                sx0 = ox + x_map[str(bg["x"][0])] + float(bg.get("dx0_mm", 0.0))
+                sx1 = ox + x_map[str(bg["x"][1])] + float(bg.get("dx1_mm", 0.0))
+                sy0 = oy + y_map[str(bg["y"][0])] + float(bg.get("dy0_mm", 0.0))
+                sy1 = oy + y_map[str(bg["y"][1])] + float(bg.get("dy1_mm", 0.0))
+                if sx0 > sx1: sx0, sx1 = sx1, sx0
+                if sy0 > sy1: sy0, sy1 = sy1, sy0
+                msp.add_lwpolyline([(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)], close=True, dxfattribs={"layer": "SLAB_EDGE", "linetype": "DASHED"})
+                if sl.get("beam_label") or sl.get("label"):
+                    add_text(msp, sl.get("beam_label", sl.get("label", "")), (0.5 * (sx0 + sx1), 0.5 * (sy0 + sy1)), 1.75 * scale, "SLAB_EDGE", align=TextEntityAlignment.MIDDLE_CENTER)
+            elif sl.get("free_edges"):
+                bg = sl["boundary_grids"]
+                fx0 = ox + x_map[str(bg["x"][0])] + float(bg.get("dx0_mm", 0.0))
+                fx1 = ox + x_map[str(bg["x"][1])] + float(bg.get("dx1_mm", 0.0))
+                fy0 = oy + y_map[str(bg["y"][0])] + float(bg.get("dy0_mm", 0.0))
+                fy1 = oy + y_map[str(bg["y"][1])] + float(bg.get("dy1_mm", 0.0))
+                if fx0 > fx1: fx0, fx1 = fx1, fx0
+                if fy0 > fy1: fy0, fy1 = fy1, fy0
+                fe_ext0 = float(sl.get("free_edge_ext0_mm", 0.0))
+                fe_ext1 = float(sl.get("free_edge_ext1_mm", 0.0))
+                for fe in sl.get("free_edges", []):
+                    if fe == "top":
+                        msp.add_line((fx0 - fe_ext0, fy1), (fx1 + fe_ext1, fy1), dxfattribs={"layer": "SLAB_EDGE"})
+                    elif fe == "bottom":
+                        msp.add_line((fx0 - fe_ext0, fy0), (fx1 + fe_ext1, fy0), dxfattribs={"layer": "SLAB_EDGE"})
+                    elif fe == "left":
+                        msp.add_line((fx0, fy0 - fe_ext0), (fx0, fy1 + fe_ext1), dxfattribs={"layer": "SLAB_EDGE"})
+                    elif fe == "right":
+                        msp.add_line((fx1, fy0 - fe_ext0), (fx1, fy1 + fe_ext1), dxfattribs={"layer": "SLAB_EDGE"})
         notes = floor.get("beam_sheet_notes", [])
         title = f"{floor['name']}梁平法施工图"
         sheet_no = floor.get("beam_sheet_no", f"结施-{floor['floor_id']}-梁")

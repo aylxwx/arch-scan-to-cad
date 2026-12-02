@@ -57,9 +57,10 @@ Never blindly redraft an entire building in one shot. Confirm engineering choice
    - Upper-floor wing setback / parapet boundaries (`建施` roof termination vs `结施` parapet outline), top-story sudden height jumps, and RC frame column downgrades to `GZ` (whip-effect weak top stories);
    - Seismic-joint double walls sharing a monolithic strip footing (`不兼沉降缝`) or undersized settlement joints (`120mm`) combined with general-notes soil-softening warnings;
    - Footnotes below legacy hand-tabulated steel schedules omitting corbels or columns (`挑耳筋/柱筋未作统计`);
-   - Roof penthouse/machine-room total area vs 30% roof-area seismic threshold, printed-total typos (`6000→9000`), and cross-sheet elevation conflicts (`24.300` vs `24.100`);
-   - Handwritten field modification notes & X-marks on original blueprints, plus missing-sheet index chains (`结施 24~50`) and phone-photo folded-corner occlusions;
-   - Symmetric strip footing widths (`J5` vs `J4`) across mirrored wings on Foundation plans (`floor_type="foundation"`).
+   - Roof penthouse/machine-room total area vs 30% roof-area seismic threshold, printed-total typos (`6000→9000`), systematic copied-span typos across stacked elevations (`B~C 3300 vs 3900`), and cross-sheet elevation/drainage-slope conflicts (`4.170` struct vs `4.180` 1% slope, `24.300` vs `24.100`, sloped roof ridge/eave heights);
+   - Handwritten field modification notes & X-marks on original blueprints (e.g., lowered cantilever ground-beam tops, added trench openings, "防空洞" site warnings), misapplied live-load/door-window tables from sibling buildings, missing-sheet index chains (`结施 24~50`), and phone-photo folded-corner occlusions;
+   - Symmetric strip footing widths (`J5` vs `J4`) and inverted-T column strip footings (`TJ1/TJ2` + `JZL` rib beams + cantilevered ground beams) on Foundation plans (`floor_type="foundation"`).
+   - **22G101-1 §4.2.4 & General-Note Fidelity**: Annotate symmetric intermediate beam supports ONCE (one side only) to prevent span label clutter; verify non-default general-note rules such as **`4Φ8@50` (`count_each_side=4`)** additional stirrups instead of defaulting to `3+3`; explicitly declare `free_edges` (`["top"]`, `["top","left","right"]`) on every 3-sided supported landing/balcony/canopy so free slab edges NEVER lack boundary lines (`SLAB_EDGE`)!
    Capture side-by-side blueprint crops for every finding in the HTML report.
 
 ### Gate ④: Deterministic Validation, DXF Generation & 4-Layer Pre-Delivery Verification
@@ -78,7 +79,7 @@ Run the thin deterministic toolchain (`.venv\Scripts\python.exe`):
 **Mandatory 4-Layer Self-Audit Before Delivering to User**:
 1. **`validate_ir.py` exits 0**: `errors == 0`, `GRID_CLOSURE_OK` on all floors, `GZ_WALL_FLUSH_OK` on all masonry floors, **`FRAME_BEAM_COL_CONTAINED_OK`** (`0` `BEAM_OUTSIDE_COLUMN` errors on all frame floors!), `FOUNDATION_OK` on foundation/piles, `SLAB_SUPPORTS_OK` on all slab floors.
 2. **Programmatic DXF Entity Check (ALL combined + split sheets)**:
-   - `100%` of `TEXT` entities have pure `(halign=0, valign=0)` alignment and explicit `width=0.7`;
+   - `100%` of `TEXT` entities have pure `(halign=0, valign=0)` alignment, explicit `width=0.7`, `0` bare Unicode `Φ/φ/∅` (`bad_rebar == 0`), AND **`0` SHX-unsupported Unicode glyphs (`bad_shx == 0`: zero `①~⑩`, `→`, `≈`, `≤`, `≥`, `·`, `γ` that render as `?` in AutoCAD `tssdeng.shx+hztxt.shx`!)**;
    - `0` unclosed `WALL`/`FND_STRIP`/`FND_ISO`/`FND_PILE`/`COLU`/`COLU_GZ` polylines AND `0` dashed top/shoulder lines on sloped foundations (`dashed_strip == 0`);
    - **4 Mandatory Native-`LINE` Beam Open-Junction Gates** (`BEAM` & `FND_BEAM`):
      - `beam_non_line == 0` (`100%` native AutoCAD `LINE`, zero closed beam boxes!);
@@ -87,12 +88,12 @@ Run the thin deterministic toolchain (`.venv\Scripts\python.exe`):
      - `beam_on_obs_dup == 0` (zero duplicate cyan lines pasted over column/wall borders);
    - `100%` of `SLAB_REIN_BOT` & `SLAB_REIN_TOP` are `LWPOLYLINE` with `const_width=50.0`, `0` zero-length mirrored negative bars;
    - `100%` consistent `[Sxx-DIFF-NN]` cross-references between DXF sheet footnotes and P1.5 HTML/Markdown report.
-3. **Scan Overlay Check**: Verify green-box column/GZ/pile-cap overlay on calibrated original blueprint shows zero missed/extra members.
+3. **Scan / Phone-Photo Homography Overlay Check**: Verify column/GZ/beam/pile-cap overlay on calibrated original blueprint (using **4-corner perspective homography** for mobile-phone photographed drawings!) shows zero missed/extra members.
 4. **High-DPI Zoom Visual Audit**: Render and visually inspect macro PNGs of:
    - **Exterior corner columns & corridor axes**: verify perimeter & corridor beams align **0mm flush with column outer/corridor faces** (`边梁/走道梁齐柱外皮`), stepped stairwell transitions absorb offsets cleanly inside the column, and `TSSD_CDIM_100` (`COLU_DIM`) dimensions are crisp;
    - **Beam `T`, `+`, and `L` junctions** (solid `BEAM`, dashed `SLAB`, and `FND_BEAM`): verify ALL intersecting beam mouths break open into crisp 90° inner L-corners, 2-beam L-corners close dead-square, and auto-snapped secondary/cantilever beams have zero air gaps;
-   - **Foundation `22G101-3` widest-base-line-only footings**: verify `TJBp`/`DJp` Pingfa labels have zero omitted bays, `TSSD_FDIM_100` (`PUB_DIM`) base dimensions are readable, merged twin/eccentric/circular footings & `FND_PILE` pile caps/piles are exact;
-   - **Walls, openings & dense rebar/annotations**: angled/45° mitered wall corners, LL-style flush door/window openings (`240mm`/`370mm`), bracketed beam Pingfa overrides, `3+3` red `BEAM_ADD` ticks, `[待补:缺结施XX]` tags, and exterior/interior/cantilever/`cross_slab_bars` slab rebar (specs cleanly on ONE side clear of beams/walls).
+   - **Foundation `22G101-3` widest-base-line-only footings**: verify `TJBp`/`DJp`/`JZL` Pingfa labels have zero omitted bays, `TSSD_FDIM_100` (`PUB_DIM`) base dimensions are readable, merged twin/eccentric/circular footings, inverted-T column strip footings & `FND_PILE` pile caps/piles are exact;
+   - **3-Sided/Cantilevered Free Slab Edges, Exterior Stairs & Dense Rebar**: verify every beamless free edge (`free_edges`) draws a crisp continuous `SLAB_EDGE` line flush with supporting beam tips, `stair_flight` treads & labels clear dimension bands, `3+3` or `4+4` red `BEAM_ADD` ticks match general notes, `[待补:缺结施XX]` tags are clear, and orthogonal slab rebar/negative bars have zero crossings or `?` glyphs.
 
 ---
 
