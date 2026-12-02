@@ -144,7 +144,9 @@
      - 对当层全部梁与纯 2 梁 `L` 角斜接四边形执行统一 2D 布尔并集 `all_beam_union = unary_union(beam_polys + l_miters).buffer(0)`，随后扣除柱与承重墙 `beam_clean = all_beam_union.difference(base_obs)`；
      - 遍历 `beam_clean` 每个多边形外环与内孔环，跨首尾缝合并连续共线顶点（保证连续梁背边及板图 `DASHED` 虚线单段等距不断裂），对每条边执行 `0.000mm` 柱/墙接触面精确剔除（附 `0.02mm` 斜墙浮点漂移兜底），输出 100% 纯净 AutoCAD 原生 `LINE` 实体（`BEAM` / `FND_BEAM`），仅自由悬挑端保留端头封口；
      - Layer 2 审计永久固化 **4 项硬门禁**：`beam_non_line == 0`、`beam_in_col == 0`、`beam_in_beam == 0`（零梁线跨过相交梁口）、`beam_on_obs_dup == 0`（零柱/墙面重线盖帽）；
-  2. **框架柱逐段实测偏心与真线性 `TSSD_CDIM_100` 尺寸**：严格自平面外皮尺寸（`250`/`225`）与框架梁立面详图逐层还原每根柱的 `west/east/south/north` 偏心（含 `1~7F → 8~9F → RF → MR` 逐段收小），并用紧凑真标注样式 `TSSD_CDIM_100`（`dimtxt=1.05`, `_ARCHTICK`, `COLU_DIM`）标注代表偏心轴线；
+  2. **框架柱与外围/走道框架梁联动实测偏心（`边梁/走道梁外皮齐柱外皮`）+ `TSSD_CDIM_100` 与 `BEAM_OUTSIDE_COLUMN` 硬门禁**：
+     - 严格自平面外皮尺寸（`250`/`225`）、预制板跨度差（`3230/3255 vs 3130`）、建筑平面墙柱齐平关系及框架梁立面详图逐层还原每根柱的 `west/east/south/north` 偏心（含 `1~7F → 8~9F → RF → MR` 逐段收小），并同步为全部外围边梁、楼梯间凸出外墙梁及双侧走道梁配置精确 `offset_mm`，使梁外皮与柱外皮 0.000mm 齐平（绝不遗留居轴内凹台阶）；
+     - `render_dxf.py` 内置「次梁/悬挑边梁端点自动吸附偏心主梁真实中心线」机制，`validate_ir.py` 新增 **`BEAM_OUTSIDE_COLUMN`（`FRAME_BEAM_COL_CONTAINED_OK`）** 硬门禁防止任何框架梁出柱悬边；代表偏心轴采用紧凑真标注样式 `TSSD_CDIM_100`（`dimtxt=1.05`, `_ARCHTICK`, `COLU_DIM`）；
   3. **`22G101-3` 基础制图三准则**：条基/独基一律转写为标准平法（`TJBp`/`DJp`，代表跨引线全注 + 其余跨简号零遗漏），坡形基础默认仅绘基底最宽实线外轮廓（`draw_step_lines=False`, `step_bx_mm=0`），并采用 `TSSD_FDIM_100`（`dimtxt=2.0`, `PUB_DIM`）补齐 `b1/b2`、防震缝共基 `1600|300|1500` 及双柱联基 `1930|3000|1930` 等定位尺寸。
 - **影响**：彻底终结长久存在的梁线相交打断与重线顽疾，使 `simple01`、`simple02`、`simple03` 三大跨年代医院真实案例全套 **`v3`** 图纸（合计 56 张独立施工图 + 3 份总装配图）达到 100% 统一、干净的设计院一线 TSSD 交付标准。
 

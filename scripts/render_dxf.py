@@ -536,7 +536,8 @@ def build_and_draw_structural_geometry(
     mode: str,
 ) -> tuple[Any, Any]:
     """
-    Build exact shapely geometries for Columns, Walls (with openings cut!), and Priority-Tiered Beams,
+    Build exact shapely geometries for Columns, Walls (with openings cut!), and Unified Open-Junction
+    Native-LINE Beams (with 2-beam L-corner miters & auto-snap to eccentric perpendicular beams),
     perform exact boolean trimming & end closure, draw them cleanly, and register obstacles in PlacementManager.
     """
     # 1. Columns (KZ & GZ)
@@ -639,11 +640,54 @@ def build_and_draw_structural_geometry(
         L_b = math.hypot(x1 - x0, y1 - y0)
         if L_b < 5.0:
             continue
+        al_meta = bm.get("axis_line") if not (bm.get("start_grid") and bm.get("end_grid")) else None
         raw_beams.append({
             "bm": bm, "x0": x0, "y0": y0, "x1": x1, "y1": y1,
             "b": b_mm, "h": h_mm, "L": L_b, "orient": orient,
-            "cline": LineString([(x0, y0), (x1, y1)]),
+            "al_axis": str(al_meta["axis"]) if al_meta else None,
+            "al_from": str(al_meta["from"]) if al_meta else None,
+            "al_to": str(al_meta["to"]) if al_meta else None,
+            "al_ext_s": float(al_meta.get("extend_start_mm", 0.0)) if al_meta else 0.0,
+            "al_ext_e": float(al_meta.get("extend_end_mm", 0.0)) if al_meta else 0.0,
         })
+
+    # Auto-snap terminating beam endpoints that land on a grid axis carrying an eccentric (offset) perpendicular beam
+    # directly onto that perpendicular beam's true offset centerline (eliminates gaps at T-junctions & cantilever L-corners!).
+    for bi in raw_beams:
+        if bi["al_axis"] is None:
+            continue
+        if bi["orient"] == "vertical":
+            if abs(bi["al_ext_s"]) < 1.0 and (all_col_union.is_empty or not Point(bi["x0"], bi["y0"]).within(all_col_union.buffer(5.0))):
+                for bj in raw_beams:
+                    if bj["orient"] == "horizontal" and bj["al_axis"] == bi["al_from"]:
+                        if min(bj["x0"], bj["x1"]) - 350.0 <= bi["x0"] <= max(bj["x0"], bj["x1"]) + 350.0:
+                            if 1.0 < abs(bj["y0"] - bi["y0"]) <= 350.0:
+                                bi["y0"] = bj["y0"]
+                                break
+            if abs(bi["al_ext_e"]) < 1.0 and (all_col_union.is_empty or not Point(bi["x1"], bi["y1"]).within(all_col_union.buffer(5.0))):
+                for bj in raw_beams:
+                    if bj["orient"] == "horizontal" and bj["al_axis"] == bi["al_to"]:
+                        if min(bj["x0"], bj["x1"]) - 350.0 <= bi["x1"] <= max(bj["x0"], bj["x1"]) + 350.0:
+                            if 1.0 < abs(bj["y0"] - bi["y1"]) <= 350.0:
+                                bi["y1"] = bj["y0"]
+                                break
+        elif bi["orient"] == "horizontal":
+            if abs(bi["al_ext_s"]) < 1.0 and (all_col_union.is_empty or not Point(bi["x0"], bi["y0"]).within(all_col_union.buffer(5.0))):
+                for bj in raw_beams:
+                    if bj["orient"] == "vertical" and bj["al_axis"] == bi["al_from"]:
+                        if min(bj["y0"], bj["y1"]) - 350.0 <= bi["y0"] <= max(bj["y0"], bj["y1"]) + 350.0:
+                            if 1.0 < abs(bj["x0"] - bi["x0"]) <= 350.0:
+                                bi["x0"] = bj["x0"]
+                                break
+            if abs(bi["al_ext_e"]) < 1.0 and (all_col_union.is_empty or not Point(bi["x1"], bi["y1"]).within(all_col_union.buffer(5.0))):
+                for bj in raw_beams:
+                    if bj["orient"] == "vertical" and bj["al_axis"] == bi["al_to"]:
+                        if min(bj["y0"], bj["y1"]) - 350.0 <= bi["y1"] <= max(bj["y0"], bj["y1"]) + 350.0:
+                            if 1.0 < abs(bj["x0"] - bi["x1"]) <= 350.0:
+                                bi["x1"] = bj["x0"]
+                                break
+        bi["L"] = math.hypot(bi["x1"] - bi["x0"], bi["y1"] - bi["y0"])
+        bi["cline"] = LineString([(bi["x0"], bi["y0"]), (bi["x1"], bi["y1"])])
 
     # Exact outer miter closure for true 2-beam L-corners (any angle 45/90/135 deg, any widths/tiers)
     # so L-corners form dead-square/cleanly mitered outer joins with zero notches under unified boolean union.
@@ -1517,7 +1561,7 @@ def draw_beam_annotations(
     stem_text_gap = 75.0     # Matches ref_template.dxf +61mm tight alignment!
 
     for bm, x0, y0, x1, y1, b_mm, orient in beam_geoms_meta:
-        if bm.get("compact_label"):
+        if bm.get("compact_label") or bm.get("hide_label"):
             continue
         cent = bm["centralized"]
         h_val = cent.get("h_mm")
@@ -1602,7 +1646,7 @@ def draw_beam_annotations(
     # --- PASS 4: Duplicate beam tags (with short TSSD perpendicular leader stems!) ---
     dup_h = 2.1 * scale
     for bm, x0, y0, x1, y1, b_mm, orient in beam_geoms_meta:
-        if not bm.get("compact_label"):
+        if not bm.get("compact_label") or bm.get("hide_label"):
             continue
         lbl = f"{bm['id']}{bm.get('span_count_tag', '')}"
         tw = visual_char_units(lbl) * dup_h

@@ -301,6 +301,65 @@ def validate_ir(ir: dict) -> dict:
         if w_rects and gz_bad == 0:
             add(info, "GZ_WALL_FLUSH_OK", fid, "全部构造柱与相交砖墙外皮 0mm 严格齐平")
 
+        # Hard check: Every RC frame beam MUST stay strictly within (or flush with) its supporting RC columns'
+        # perpendicular faces (skip foundation strap beams intentionally wider than column, e.g. JL1/JL2 550 vs 370).
+        is_fnd_floor = (fl.get("floor_type") == "foundation")
+        rc_cols = []
+        for col in fl.get("columns", []):
+            if col.get("kind") != "rc_column":
+                continue
+            gp = col.get("grid_pos", {})
+            if str(gp.get("x")) not in x_map or str(gp.get("y")) not in y_map:
+                continue
+            cx = x_map[str(gp["x"])] + float(gp.get("dx_mm", 0.0))
+            cy = y_map[str(gp["y"])] + float(gp.get("dy_mm", 0.0))
+            sec = col.get("section", {})
+            if sec.get("shape") == "circle":
+                r = float(sec.get("d_mm", 500.0)) * 0.5
+                wl_c = wr_c = hb_c = ht_c = r
+            else:
+                b_c, h_c = float(sec.get("b_mm", 500)), float(sec.get("h_mm", 500))
+                wl_c = float(sec.get("west_mm", b_c * 0.5))
+                wr_c = float(sec.get("east_mm", b_c * 0.5))
+                hb_c = float(sec.get("south_mm", h_c * 0.5))
+                ht_c = float(sec.get("north_mm", h_c * 0.5))
+            rc_cols.append((col.get("id", "?"), cx, cy, cx - wl_c, cx + wr_c, cy - hb_c, cy + ht_c))
+
+        bc_bad = 0
+        for bm in fl.get("beams", []):
+            if bm.get("separate_subplan") or bm.get("kind") != "rc_frame_beam" or bm.get("start_grid"):
+                continue
+            al = bm.get("axis_line", {})
+            b_w = float(bm.get("centralized", {}).get("b_mm", 250.0))
+            off = float(al.get("offset_mm", 0.0))
+            es, ee = float(al.get("extend_start_mm", 0.0)), float(al.get("extend_end_mm", 0.0))
+            if al.get("type") == "horizontal" and str(al.get("axis")) in y_map and str(al.get("from")) in x_map and str(al.get("to")) in x_map:
+                by_ax = y_map[str(al["axis"])]
+                bx0, bx1 = sorted([x_map[str(al["from"])] - es, x_map[str(al["to"])] + ee])
+                bm_min, bm_max = by_ax + off - b_w * 0.5, by_ax + off + b_w * 0.5
+                for cid, cx, cy, c_xmin, c_xmax, c_ymin, c_ymax in rc_cols:
+                    if abs(cy - by_ax) <= 5.0 and bx0 - 5.0 <= cx <= bx1 + 5.0:
+                        if is_fnd_floor and b_w > (c_ymax - c_ymin) + 1.0:
+                            continue
+                        if bm_min < c_ymin - 2.0 or bm_max > c_ymax + 2.0:
+                            add(errors, "BEAM_OUTSIDE_COLUMN", f"{fid}/{bm.get('id')}",
+                                f"框架梁 Y=[{bm_min-by_ax:.0f},{bm_max-by_ax:.0f}] 超出框架柱 {cid} 侧面 Y=[{c_ymin-by_ax:.0f},{c_ymax-by_ax:.0f}]")
+                            bc_bad += 1
+            elif al.get("type") == "vertical" and str(al.get("axis")) in x_map and str(al.get("from")) in y_map and str(al.get("to")) in y_map:
+                bx_ax = x_map[str(al["axis"])]
+                by0, by1 = sorted([y_map[str(al["from"])] - es, y_map[str(al["to"])] + ee])
+                bm_min, bm_max = bx_ax + off - b_w * 0.5, bx_ax + off + b_w * 0.5
+                for cid, cx, cy, c_xmin, c_xmax, c_ymin, c_ymax in rc_cols:
+                    if abs(cx - bx_ax) <= 5.0 and by0 - 5.0 <= cy <= by1 + 5.0:
+                        if is_fnd_floor and b_w > (c_xmax - c_xmin) + 1.0:
+                            continue
+                        if bm_min < c_xmin - 2.0 or bm_max > c_xmax + 2.0:
+                            add(errors, "BEAM_OUTSIDE_COLUMN", f"{fid}/{bm.get('id')}",
+                                f"框架梁 X=[{bm_min-bx_ax:.0f},{bm_max-bx_ax:.0f}] 超出框架柱 {cid} 侧面 X=[{c_xmin-bx_ax:.0f},{c_xmax-bx_ax:.0f}]")
+                            bc_bad += 1
+        if bc_bad == 0 and rc_cols and any(b.get("kind") == "rc_frame_beam" for b in fl.get("beams", [])):
+            add(info, "FRAME_BEAM_COL_CONTAINED_OK", fid, "全部框架梁均严格收敛于框架柱外皮以内（零出柱悬边）")
+
         # Check foundation elements when present
         for sf in fl.get("strip_footings", []):
             sfid = sf.get("id", sf.get("tag", "?"))
