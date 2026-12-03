@@ -73,12 +73,12 @@ IR（Intermediate Representation，JSON 文件）是连接“大模型识图”�
 | 字段 | 关键说明 |
 | :--- | :--- |
 | `floor_id` / `name` / `floor_type` | `floor_type`: `"standard"`（默认）或 `"foundation"`；可选 `sheet_modes: ["beam"]` / `["slab"]` / `["foundation"]` |
-| `default_thickness_mm` | 本层未注明板厚（与之一致的现浇板图面自动省略 `h=xxx`） |
+| `default_thickness_mm` / `default_bottom_rebar` | 本层未注明板厚（同厚现浇板自动省略 `h=xxx`）；可选 `default_bottom_rebar`（配置后匹配该默认值的底筋仅绘筋线、省略重复文字并在说明注“未注明板底筋均为 XXX”，留空则全量直标） |
 | `grid` | `x_axes: [{label, coord_mm}]`、`y_axes: [...]`、`closure_check: {x_total_mm, y_total_mm}`（须严格递增且 0mm 闭合） |
 | `columns[]` | `id`, `kind` (`rc_column` / `masonry_tie_column`), `grid_pos: {x, y, dx_mm, dy_mm}`, `section: {b_mm, h_mm, west_mm, east_mm, south_mm, north_mm}`（圆柱用 `shape: "circle", d_mm`）, `show_ecc_dim`, `show_label` |
 | `walls[]` | `id`, `start_grid`, `end_grid`, `thickness_mm`, `offset_mm`, `openings: [{kind: "door"\|"window", pos_frac/offset_mm, width_mm}]` |
 | `beams[]` | `id`, `kind` (`rc_frame_beam` / `rc_secondary_beam` / `cantilever_beam`), `axis_line: {type: "horizontal"\|"vertical", axis, from, to, offset_mm, extend_start_mm, extend_end_mm}`（斜梁用 `start_grid`/`end_grid`）, `centralized: {b_mm, h_mm, missing_detail_ref, stirrup, top_continuous, bottom_continuous, side_rebar, elevation_offset_m}`, `spans[]`（兼容别名 `in_situ_spans[]`）, `add_stirrups[]`（含 `count_each_side`, `spacing_mm`）, `hangers[]`, `compact_label`, `hide_label` |
-| `slabs[]` | `kind`: `cast_in_place` / `precast_ykb` / `opening` / `stair_flight`；`boundary_grids: {x:[a,b], y:[c,d], dx0_mm...}`；现浇板含 `thickness_mm`, `elevation_offset_m`, `hatch_wet`, `free_edges` (`["top","bottom","left","right"]`), `bottom_x`/`bottom_y`（兼容别名 `bottom_rebar: {x, y}`）, `negative_bars[]`（`edge`, `support_type: "exterior"\|"interior"`, `left_mm`, `right_mm`, `pos_frac`, `spec`, `orig_tag`）, `cross_slab_bars[]` |
+| `slabs[]` | `kind`: `cast_in_place` / `precast_ykb` / `opening` / `stair_flight`；`boundary_grids: {x:[a,b], y:[c,d], dx0_mm...}`；现浇板含 `thickness_mm`, `elevation_offset_m`, `hatch_wet`, `free_edges` (`["top","bottom","left","right"]`), `bottom_x`/`bottom_y`（兼容别名 `bottom_rebar: {x, y}`）, `negative_bars[]`（`edge`, `support_type: "exterior"\|"interior"`, `left_mm`, `right_mm`, `beam_offset_mm`, `pos_frac`/`pos_mm`, `spec`, `orig_tag`）, `cross_slab_bars[]` |
 | 基础元素（`floor_type="foundation"`） | `strip_footings[]`（`draw_step_lines: false`, `pingfa_lines`, `show_dim`, `dim_splits_mm`, `extend_start_mm/end_mm`）、`isolated_footings[]`（`footing_dx_mm/dy_mm`, `col_shape`, `step_bx_mm: 0`）、`pile_caps[]`（`bx_mm/by_mm` 或 `polygon_rel`, `piles_rel`）、`piles[]`、`raft_zones[]`（`rebar_note`）、`foundation_dims[]` |
 | 右侧附表与图注 | `slab_sheet_notes`、`beam_sheet_notes`、`foundation_sheet_notes`、`custom_tables` / `beam_custom_tables` / `slab_custom_tables` |
 
