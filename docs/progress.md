@@ -3,9 +3,9 @@
 > 切换设备后，新会话先读本文件和 `docs/decisions.md`，即可恢复上下文。
 
 ## 当前状态
-- **当前阶段**：**通用型中文 `arch-scan-to-cad` Skill 重构与配套工具链防阻断加固已全面完成并验证通过（`ADR-013`）！** `.agents/skills/arch-scan-to-cad/` 已升级为「精简中文主入口 `SKILL.md`（89 行）+ 4 份主题化中文 `references/` 渐进式按需加载」的跨 Agent / 多模型通用架构，支持完整建+结、仅结构图、残缺/单页/缺总说明及纯审计四模式智能分流；同步消除 `validate_ir.py` / `render_report.py` / `render_dxf.py` 中的样例硬编码与缺字段阻断缺陷，全部通过多场景回归与零样例痕迹审计。
-- **最后更新**：2026-12-02
-- **当前目标**：待用户确认后提交并推送本阶段重构成果至 GitHub，后续可承接任意新类型工程（含仅结构图、残缺散图、剪力墙/框剪、加层改造）或启动 Phase 4 / P2 YJK 导图探索。
+- **当前阶段**：**第五案例 `simple05`（2003 5.1 万㎡大型商业综合楼 · 12 结构层 22 张施工图）全量 1:1 精转 `v4` 与 `ADR-014` 引擎/Skill 升级全面完成并通过全部门禁！** 全楼 22 张主施工图已无重叠装配入单张总 DXF（`outputs/simple05/simple05_FULL_EXACT_v4.dxf`）及 22 张 `(0,0)` 独立分图，同步输出 C 类（50 年）P1.5 审计报告（含第六章原图楼板钢筋编号配筋校对对照表）与独立板筋校对总表。
+- **最后更新**：2026-12-03
+- **当前目标**：待用户核验 `simple05` `v4` 交付物并确认后，可统一提交推送 `ADR-013` + `ADR-014` 仓库改动至 GitHub 远程仓库。
 
 ---
 
@@ -74,13 +74,20 @@
   - 将 `.agents/skills/arch-scan-to-cad/` 彻底去样例过拟合（`0` 样例编号、`0` 内部 `ADR`、`0` 平台专属命令、`0` 绝对路径、`0` 断链），重构为「89 行精简中文 `SKILL.md`（双语 YAML 触发头 + 4 红线 + Step 0 四模式智能分流）+ 4 份自包含中文主题参考文档（`input-and-image-prep.md`、`structural-reading-audit.md`、`cad-tssd-22g101.md`、`ir-schema-and-tools.md`）」，支持仓库模式与脱离仓库独立降级模式，适配多大模型与多 Agent 平台；
   - 同步加固 `scripts/validate_ir.py`（支持 `partial`/`missing_general_notes`/`--partial` 降级放行与 `UNKNOWN` 占位）、`scripts/render_report.py`（消除 `seismic`/`materials` 缺失 `KeyError`，无建筑图时自动切换「结构图内矛盾审计」视图）、`scripts/render_dxf.py`（`include_default_kz_table` 默认改 `False`、动态生成材料保真/缺总说明声明、新增 `sheet_modes` 单图出图），全部通过模式 B（仅结构图）、模式 C（残缺单页缺总说明）及既有全楼完整 IR 零回归测试。
 
+- [x] **Phase 3.6 `ADR-014` 超大型公建案例 `simple05`（2003 · 51,348 m² 商业综合楼，12 层 22 张主图）全量 `v4` 1:1 精转与 Skill/引擎升级**：
+  - 突破 `147.0m × 95.4m` 东西双区 22 张施工图合图排版难题，完成全楼 **12 个结构层 22 张施工图**（桩位图 `PILE`、承台基础图 `FND`、以及 `±0.000`/`6.000`/`12.000`/`17.500`/`21.500m` 东西双区各板图+梁图），零重叠装配入单张总 DXF（`outputs/simple05/simple05_FULL_EXACT_v4.dxf`）+ 22 张 `(0,0)` 独立分图；
+  - 完成全 10 个上部楼层 **梁纵筋 100% `HRB400`（`%%132`）/ 箍筋 `HPB235`（`%%130`）** 校正、补齐 `6.000m` 东区楼梯四南侧 2 根漏绘竖向次梁、全量补齐梁原位支座筋/跨中筋、落实全部外围及 `880mm` 伸缩缝边梁外皮 0mm 齐平柱外皮偏心、并对 10 层全部连续次梁支座逐一对照原图 1:1 修正为双排/三排配筋（`4/2`、`4/3`、`4/4`、`5/2`、`5/3`、`5/4`、`5/5`、`4/4/2`、`5/5/2`）；
+  - 升级 `scripts/render_dxf.py` 与 `scripts/render_report.py`：默认不在楼板平面图上打印原图编号（`PLAN_TAGS=0`），改为直接注写实配钢筋规格与伸出长度，同时在每张板施工图右侧说明栏与审计报告第六章自动按原图数字序 `(1), (2), ...` 生成「原图楼板支座负筋/底筋编号配筋校对对照表」；将「看不清钢筋符号必向用户确认」「次梁多排严禁模板化」「板图去编号+附原图编号对照表」三大铁律永久固化入 `.agents/skills/arch-scan-to-cad/`；
+  - 全量通过 4 层硬核质检：`validate_ir.py` **`0 Errors`**（49 项通过）、`22` 张外图框 **`overlaps=0`**、**`23/23` DXF ALL PASS**（扫描 `25,328` 处文字，10 张梁图 `HRB335=0`，10 张板图 `PLAN_TAGS=0` 且 `ORIG_TABLE=OK`）及 7 组高倍率视觉放大复检。
+
 ---
 
 ## 下一步待办（Next Up）
 - [x] **Git 跨设备提交与仓库公开**：完成文档案例名称脱敏、历史清理及 `ADR-010`/`ADR-011`、Skill/规范固化、全梁双向打断 `LINE` 引擎同步，并将仓库设为 GitHub 公开库
 - [x] **`simple04` 手机实拍老图全楼 7 图验收与 `ADR-012` Skill 固化**：完成 `free_edges`、`bad_shx=0`、手机实拍去影/单应性工作流沉淀
 - [x] **通用型中文 Skill 重构与残缺/单专业脚本兼容加固（`ADR-013`）**：完成四模式路由、渐进式中文模块重构与全场景回归验证
-- [ ] **Git 提交与跨设备推送**：将本次 `ADR-013` 重构与此前本地 `f998dcf` 提交一并同步至 GitHub 远程仓库
+- [x] **超大型 5 万㎡综合楼 `simple05` 22 图 `v4` 全量精转与 `ADR-014` 固化**：完成零重叠合图、全楼次梁多排支座 1:1 校正、板图去编号+原图编号配筋对照表与 Skill 更新
+- [ ] **Git 提交与跨设备推送**：待用户确认后将 `ADR-013` + `ADR-014` 仓库改动推送至 GitHub 远程仓库
 - [ ] **Phase 4 下一阶段方向**：接入新复杂结构案例（如仅结构图/残缺图/剪力墙/框剪/复杂加层改造）或启动 P2 盈建科 YJK 导图衔接
 
 ---
@@ -88,11 +95,12 @@
 ## 交接备忘（Handoff Notes）
 - 远程仓库地址：`https://github.com/aylxwx/arch-scan-to-cad.git`
 - 运行环境：项目根目录 `.venv`（`pip install -r requirements.txt`，含 `shapely>=2.0.0`），全脚本零硬编码绝对路径。
-- 本地四大真实案例全楼最新验收产物（合计 **63 张标准 `22G101` + TSSD 施工图**，均位于被 `.gitignore` 忽略的 `outputs/`）：
+- 本地五大真实案例全楼最新验收产物（合计 **85 张标准 `22G101` + TSSD 施工图**，均位于被 `.gitignore` 忽略的 `outputs/`）：
   - **`simple01`（2003 · 案例 A，全楼 8 层 15 图 `v3`）**：`outputs/simple01/simple01_FULL_22G101_v3.dxf`、`simple01_FULL_report.html`
   - **`simple03`（1994 · 案例 C，全楼 9 层 17 图 `v3`，含 `22G101-3` 基础平法与双向打断梁线）**：`outputs/simple03/simple03_FULL_22G101_v3.dxf`、`simple03_FULL_report.html`
   - **`simple02`（1990 · 案例 B，全楼 13 层 24 图 `v4`，含 221 桩、附房、梁柱外皮齐平偏心与双向打断梁线）**：`outputs/simple02/simple02_FULL_22G101_v4.dxf`、`simple02_FULL_report.html`
   - **`simple04`（1991 · 案例 D 手机实拍，全楼 4 层 7 图 `v1`，含倒 T 条基、3.3m 大悬挑、室外梯、自由边板边线与 `bad_shx=0`）**：`outputs/simple04/simple04_FULL_22G101_v1.dxf`、`outputs/simple04/sheets/simple04_FULL_22G101_v1_*.dxf`、`simple04_FULL_report.html` & `.md`
+  - **`simple05`（2003 · 案例 E 5.1 万㎡商业综合楼，全楼 12 层 22 图 `v4`，单张零重叠总图 + 全次梁多排 1:1 精转 + 板图去编号与原图编号配筋对照表）**：`outputs/simple05/simple05_FULL_EXACT_v4.dxf`、`outputs/simple05/simple05_FULL_report.html` & `.md`、`outputs/simple05/simple05_slab_rebar_table.md`
 
 ---
 
@@ -113,3 +121,4 @@
 | 2026-12-02 | 落地框架梁-柱外皮齐平偏心（`simple02 v4` `25/25` PASS）、次梁自动吸附与 `BEAM_OUTSIDE_COLUMN` 硬门禁，并全量同步固化入仓库 Skill（`SKILL.md` + `autocad-tssd-pitfalls.md` 第 10~11 节）与 `cad-ezdxf-tssd-spec.md` |
 | 2026-12-02 | 攻克手机实拍高难度老图 **`simple04`（案例 D · 1991 全楼 4 层 7 图 + 纯 A 类 P1.5 10 项审计报告）**，落地 `ADR-012`（`free_edges` 自由边板边线、`stair_flight`、`hatch_wet`、SHX 安全转译 `bad_shx=0` 门禁与 4 点透视单应性校核），`8/8` DXF 全绿通过并同步固化至仓库 Skill |
 | 2026-12-02 | 完成 **`ADR-013` 通用型中文 Skill 重构与配套脚本防阻断加固**：`SKILL.md` 精简至 89 行中文 + 4 份主题化中文 `references/`，建立四模式智能分流（完整/仅结构/残缺单页/纯审计）与跨 Agent 降级指引，并根除脚本样例硬编码与缺字段崩溃，多场景回归与卫生审计全绿通过 |
+| 2026-12-03 | 完成 **`simple05`（5.1 万㎡商业综合楼 12 层 22 图 `v4`）全量 1:1 精转与 `ADR-014` 固化**：实现单张总 DXF 零重叠排图（`overlaps=0`）、全楼梁 `HRB400` 及连续次梁多排支座逐支座实录、楼板平面去编号直标实配+自动生成原图编号配筋校对对照表（图面+报告双份），`23/23` DXF（`25,328` 处文字）全绿通过并固化入 Skill |

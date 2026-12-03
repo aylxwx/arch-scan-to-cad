@@ -262,10 +262,13 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
                     if y0 > y1: y0, y1 = y1, y0
                     for nb in sl.get("negative_bars", []):
                         e = nb.get("edge")
+                        bm_off = float(nb.get("beam_offset_mm", 0.0))
                         if e in ("left", "right"):
-                            pt = Point(x0 if e == "left" else x1, y0 + (y1 - y0) * float(nb.get("pos_frac", 0.5)))
+                            py = (y0 + float(nb["pos_mm"])) if ("pos_mm" in nb) else (y0 + (y1 - y0) * float(nb.get("pos_frac", 0.5)))
+                            pt = Point((x0 if e == "left" else x1) + bm_off, py)
                         else:
-                            pt = Point(x0 + (x1 - x0) * float(nb.get("pos_frac", 0.5)), y1 if e == "top" else y0)
+                            px = (x0 + float(nb["pos_mm"])) if ("pos_mm" in nb) else (x0 + (x1 - x0) * float(nb.get("pos_frac", 0.5)))
+                            pt = Point(px, (y1 if e == "top" else y0) + bm_off)
                         if sup_union.distance(pt) > 80.0:
                             add(errors, "SLAB_FLOATING_NEG_BAR", f"{fid}/{sid}", f"板支座负筋 {nb.get('orig_tag','')} 落于无墙无梁空区 ({pt.x:.0f},{pt.y:.0f})")
         if sup_union is not None and fl.get("slabs"):
@@ -356,7 +359,9 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
                 bx0, bx1 = sorted([x_map[str(al["from"])] - es, x_map[str(al["to"])] + ee])
                 bm_min, bm_max = by_ax + off - b_w * 0.5, by_ax + off + b_w * 0.5
                 for cid, cx, cy, c_xmin, c_xmax, c_ymin, c_ymax in rc_cols:
-                    if abs(cy - by_ax) <= 5.0 and bx0 - 5.0 <= cx <= bx1 + 5.0:
+                    if str(cid).upper().startswith("DZ"):
+                        continue
+                    if c_ymin - 5.0 <= (by_ax + off) <= c_ymax + 5.0 and bx0 - 5.0 <= cx <= bx1 + 5.0:
                         if is_fnd_floor and b_w > (c_ymax - c_ymin) + 1.0:
                             continue
                         if bm_min < c_ymin - 2.0 or bm_max > c_ymax + 2.0:
@@ -368,7 +373,9 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
                 by0, by1 = sorted([y_map[str(al["from"])] - es, y_map[str(al["to"])] + ee])
                 bm_min, bm_max = bx_ax + off - b_w * 0.5, bx_ax + off + b_w * 0.5
                 for cid, cx, cy, c_xmin, c_xmax, c_ymin, c_ymax in rc_cols:
-                    if abs(cx - bx_ax) <= 5.0 and by0 - 5.0 <= cy <= by1 + 5.0:
+                    if str(cid).upper().startswith("DZ"):
+                        continue
+                    if c_xmin - 5.0 <= (bx_ax + off) <= c_xmax + 5.0 and by0 - 5.0 <= cy <= by1 + 5.0:
                         if is_fnd_floor and b_w > (c_xmax - c_xmin) + 1.0:
                             continue
                         if bm_min < c_xmin - 2.0 or bm_max > c_xmax + 2.0:

@@ -16,7 +16,66 @@ import argparse
 import base64
 import html
 import json
+import re
 from pathlib import Path
+
+
+def _fmt_rebar_cn(spec: str | None) -> str:
+    if not spec:
+        return "-"
+    s = str(spec)
+    s = re.sub(
+        r"(?<![\d@/-])(\d+(?:/\d+){1,3})(HPB235|HRB335|HPB300|HRB400E?|HRB500|CRB_OLD)-(\d+)(?![@\d])",
+        lambda m: f"{sum(int(x) for x in m.group(1).split('/'))}{m.group(2)}-{m.group(3)} {m.group(1)}",
+        s,
+    )
+    for g, sym in (("HPB235-", "Φ"), ("HPB300-", "Φ"), ("HRB335-", "ΦⅡ"), ("HRB400E-", "ΦⅢ"), ("HRB400-", "ΦⅢ"), ("HRB500-", "ΦⅣ")):
+        s = s.replace(g, sym)
+    return s
+
+
+def _orig_tag_sort_key(tag: str) -> tuple[int, str]:
+    m = re.search(r"(\d+)", str(tag))
+    return (int(m.group(1)) if m else 999999, str(tag))
+
+
+def _collect_orig_slab_rebar_tables(ir: dict) -> list[dict]:
+    """Collect per-floor original numbered slab negative-bar & slab-panel rebar tables sorted by original tag."""
+    out = []
+    for fl in ir.get("floors", []):
+        neg_map: dict[str, tuple[str, str, str]] = {}
+        panel_map: dict[str, tuple[str, str, str]] = {}
+        for sl in fl.get("slabs", []):
+            if sl.get("kind", "cast_in_place") != "cast_in_place":
+                continue
+            raw_tag = str(sl.get("tag_name", "") or "").strip()
+            if raw_tag and re.fullmatch(r"\(?\d+[A-Za-z']?\)?", raw_tag):
+                br = sl.get("bottom_rebar") or {}
+                bx = _fmt_rebar_cn(sl.get("bottom_x") or br.get("x"))
+                by = _fmt_rebar_cn(sl.get("bottom_y") or br.get("y"))
+                th_s = f"h={int(sl['thickness_mm'])}" if sl.get("thickness_mm") else "-"
+                if sl.get("elevation_offset_m") is not None and abs(float(sl["elevation_offset_m"])) > 1e-4:
+                    th_s += f" ({float(sl['elevation_offset_m']):+.3f})"
+                panel_map.setdefault(raw_tag, (th_s, bx, by))
+            for nb in sl.get("negative_bars", []):
+                ot = str(nb.get("orig_tag", "") or "").strip()
+                if not ot:
+                    continue
+                sp = _fmt_rebar_cn(nb.get("spec"))
+                sc = "边支座" if nb.get("support_type") == "exterior" else "内支座"
+                l_mm = int(round(float(nb.get("left_mm", nb.get("len_mm", 0.0)))))
+                r_mm = int(round(float(nb.get("right_mm", nb.get("len_mm", 0.0)))))
+                ls = f"{max(l_mm, r_mm)}" if sc == "边支座" else f"{l_mm}/{r_mm}"
+                neg_map.setdefault(ot, (sp, sc, ls))
+        if neg_map or panel_map:
+            out.append({
+                "floor_id": fl.get("floor_id", ""),
+                "name": fl.get("name", fl.get("floor_id", "")),
+                "sheet_no": fl.get("slab_sheet_no", ""),
+                "neg_rows": [(k, *neg_map[k]) for k in sorted(neg_map.keys(), key=_orig_tag_sort_key)],
+                "panel_rows": [(k, *panel_map[k]) for k in sorted(panel_map.keys(), key=_orig_tag_sort_key)],
+            })
+    return out
 
 
 def img_to_data_uri(path_str: str | None, base_dir: Path) -> str:
@@ -215,6 +274,35 @@ def render_markdown(ir: dict) -> str:
             lines.append(
                 f"| **`{mref.get('expected_sheet', '')}`** | {mref.get('found_on', '')} | `{mref.get('ref_label', '')}` | {mref.get('impact', '')} |"
             )
+
+    slab_tbls = _collect_orig_slab_rebar_tables(ir)
+    if slab_tbls:
+        lines += [
+            "",
+            "## 六、原图楼板钢筋编号配筋校对对照表（与原图编号一一对应）",
+            "> 说明：CAD 板配筋平面图已按现行 22G101 平法直接注写实配钢筋规格与伸出长度，图面不再标注原编号；下表按各层原图编号顺序完整列出对应配筋，便于逐号校对。",
+        ]
+        for st in slab_tbls:
+            hdr = f"### {st['name']}" + (f"（{st['sheet_no']}）" if st["sheet_no"] else "")
+            lines.append("")
+            lines.append(hdr)
+            if st["neg_rows"]:
+                lines += [
+                    "**1. 原图板支座负筋编号对照表**",
+                    "| 原图编号 | 配筋规格（原牌号） | 支座类型 | 伸出长度 (mm) |",
+                    "| :--- | :--- | :--- | :--- |",
+                ]
+                for k, sp, sc, ls in st["neg_rows"]:
+                    lines.append(f"| `{k}` | `{sp}` | {sc} | {ls} |")
+            if st["panel_rows"]:
+                lines += [
+                    "",
+                    "**2. 原图楼板编号板厚及底筋对照表**",
+                    "| 原图板号 | 板厚 / 标高高差 | X向板底筋 | Y向板底筋 |",
+                    "| :--- | :--- | :--- | :--- |",
+                ]
+                for k, th_s, bx, by in st["panel_rows"]:
+                    lines.append(f"| `{k}` | {th_s} | `{bx}` | `{by}` |")
     return "\n".join(lines) + "\n"
 
 
@@ -352,6 +440,33 @@ def render_html(ir: dict, base_dir: Path) -> str:
     </table>
   </section>"""
 
+    slab_tbl_sec_html = ""
+    slab_tbls_html = _collect_orig_slab_rebar_tables(ir)
+    if slab_tbls_html:
+        blocks = []
+        for st in slab_tbls_html:
+            hdr = esc(st["name"]) + (f"（{esc(st['sheet_no'])}）" if st["sheet_no"] else "")
+            sub = [f"<h3 style='margin:16px 0 8px;color:#1e3a8a;'>{hdr}</h3>"]
+            if st["neg_rows"]:
+                nr = "".join(
+                    f"<tr><td><code>{esc(k)}</code></td><td><code>{esc(sp)}</code></td><td>{esc(sc)}</td><td>{esc(ls)}</td></tr>"
+                    for k, sp, sc, ls in st["neg_rows"]
+                )
+                sub.append(f"<table><thead><tr><th style='width:18%'>原图负筋编号</th><th style='width:32%'>实配钢筋规格</th><th style='width:20%'>支座类型</th><th>伸出长度 (mm)</th></tr></thead><tbody>{nr}</tbody></table>")
+            if st["panel_rows"]:
+                pr = "".join(
+                    f"<tr><td><code>{esc(k)}</code></td><td>{esc(th_s)}</td><td><code>{esc(bx)}</code></td><td><code>{esc(by)}</code></td></tr>"
+                    for k, th_s, bx, by in st["panel_rows"]
+                )
+                sub.append(f"<table style='margin-top:8px;'><thead><tr><th style='width:18%'>原图板号</th><th style='width:26%'>板厚 / 高差</th><th style='width:28%'>X向板底筋</th><th>Y向板底筋</th></tr></thead><tbody>{pr}</tbody></table>")
+            blocks.append("".join(sub))
+        slab_tbl_sec_html = f"""
+  <section>
+    <h2>六、原图楼板钢筋编号配筋校对对照表（与原图编号一一对应）</h2>
+    <p style="font-size:13.5px;color:#334155;margin-top:0;">CAD 板配筋平面图已按现行 22G101 平法直接注写实配钢筋规格与长度，图面不再标注原编号；下表按原图编号顺序逐层汇总，便于设计师与原蓝图逐号校对。</p>
+    {"".join(blocks)}
+  </section>"""
+
     has_legacy_conc = any(("#" in str(c.get("original_grade", "")) or "号" in str(c.get("original_grade", ""))) for c in mat.get("concrete", []))
     legacy_note_html = (
         '<div style="background:#fffbeb;border:1px solid #fcd34d;color:#92400e;padding:12px 16px;border-radius:8px;margin-top:12px;font-size:13.5px;">'
@@ -464,6 +579,7 @@ def render_html(ir: dict, base_dir: Path) -> str:
     <ul>{rev_items}</ul>
   </section>
   {missing_sec_html}
+  {slab_tbl_sec_html}
 </div>
 </body>
 </html>"""
