@@ -7,7 +7,7 @@ description: >-
 
 # 老建筑/结构扫描图转标准 CAD 通用技能（公司标准优先 · `22G101` + TSSD/YJK）
 
-本 Skill 采用 **“大模型语义理解 + 确定性 Python 脚本校验/出图/审计”** 双层架构，专为**跨 Agent（Antigravity / Claude Code / Codex / Cursor / Gemini CLI）与不同能力大模型**设计：凡易出错的几何闭合、模板虚实线判定、文字/钢筋防重叠、图层语义分离、SHX 防乱码与 11 项出图门禁，全部下沉到确定性脚本执行。
+本 Skill 采用 **“大模型语义理解 + 确定性 Python 脚本校验/出图/审计”** 双层架构，专为**跨 Agent（Antigravity / Claude Code / Codex / Cursor / Gemini CLI）与不同能力大模型**设计：凡易出错的几何闭合、模板虚实线判定、文字/钢筋防重叠、图层语义分离、SHX 防乱码与 15 项出图门禁，全部下沉到确定性脚本执行。
 
 ---
 
@@ -43,7 +43,7 @@ description: >-
    - 可多选：`基础` / `柱` / **`梁`（默认）** / **`板`（默认）** / `大样` → `--elements foundation,column,beam,slab,detail`
 3. **对齐③ — 文字大小与楼板表达方式**：
    - **文字大小模式**：`1. (推荐) 自适应文字大小（按板跨/密集度动态调节并确保零重叠）` vs `2. 指定固定文字大小（由用户指定纸面字高如 2.5mm / 3.0mm）` → `project_meta.text_size_mode` / `--text-size-mode adaptive|fixed --text-height-mm <mm>`
-   - **（勾选“板”且含井字梁/规整多跨板格时）楼板配筋表达**：`1. (推荐) 完整绘图（逐板块表达底筋与四向负筋，便于改造加固与软件建模识别）` vs `2. 简化表示（传统柱网级简洁表达）`
+   - **（勾选“板”且含井字梁/规整多跨板格时）楼板配筋表达**：`1. (推荐) 完整绘图（在 IR 中将井字梁板格逐格拆分为独立板块并补全底筋与四向负筋，便于改造加固与软件建模识别）` vs `2. 简化表示（IR 中保留传统柱网级简洁表达；二者均作用于 IR 拆格，无独立 CLI 开关）`
 4. **对齐④ — 读图疑点确认（有疑点才触发，绝不瞎猜）**：
    - 若发现模糊钢筋级别（`Φ`/`ΦⅡ`/`ΦⅢ`）、轴网总尺寸与分尺寸笔误、缺总说明年代/鉴定分类（A/B/C 类），附 400% 高清局部图逐项请用户拍板。
 
@@ -55,10 +55,10 @@ description: >-
 ### Step 3：轴网闭合、逐构件实录与工程审计
 1. **轴网 0mm 闭合**：X/Y 轴距逐跨累加与总尺寸误差严格 `0mm`。
 2. **构件逐格实录**（详 `references/structural-reading-audit.md`）：
-   - **柱/墙**：核实逐层收分与偏心；构造柱与相交砖墙 `0mm` 齐平；外边梁外皮齐柱外皮（严禁梁悬出柱外）。
+   - **柱/墙**：核实逐层收分与偏心；构造柱与相交砖墙 `0mm` 齐平；外边梁外皮齐柱外皮（严禁梁悬出柱外）；**柱平法施工图必须附全柱 `COLU_DIM` 截面分寸（`b1|b2`、`h1|h2`）及全部偏离轴网柱定位尺寸**；**若原图存在柱配筋大样图（各剖面箍筋与纵筋断面），必须 1:1 实录转绘至 `details[]` 随图输出，严禁漏绘**。
    - **梁**：拆分多楼层括号合并编号；逐支座实读单/双/三排钢筋（同直径多排一律按 `22G101-1` 写为 `总根数+钢筋符+直径 排1/排2(/排3)`，如 `16HRB400-25 6/6/4`）；核实附加箍筋与吊筋（渲染自动加粗且严禁超出梁宽）。
    - **板与开洞**：逐切片实录每块板与每根负筋（含复现编号负筋与降板密集子板）；原图采用编号表示时，平面图直标实配钢筋并在右侧/报告自动生成《原图楼板钢筋编号配筋对照表》；强化识别并准确录入**全房间开洞（`opening_style="full_room"`）、楼梯洞（`stair`）、自动扶梯（`kind="escalator"`）、室外梯段（`stair_flight`）及悬挑自由边（`free_edges`, `is_cantilever=true`）**。
-   - **大样（当选“大样”或图含重要节点大样时）**：按原图实尺（真实 mm 坐标）录入 `details[]`（支持承台/基础剖面、扶梯/电梯井道底板剖面、剪力墙约束边缘构件 `YBZ`/`GBZ`、连梁 `LL`、构造柱/圈梁/挑耳节点等），标注标高、真实 mm 尺寸与保真钢筋规格。
+   - **大样（当选“大样”或原图含柱配筋大样/重要节点大样时）**：按原图实尺（真实 mm 坐标）录入 `details[]`（支持柱配筋大样断面、承台/基础剖面、扶梯/电梯井道底板剖面、剪力墙约束边缘构件 `YBZ`/`GBZ`、连梁 `LL`、构造柱/圈梁/挑耳节点等），标注标高、真实 mm 尺寸（含斜边 `aligned` 尺寸）、多筋梳状引出标注与保真钢筋规格。
 3. **反投影叠图与分级审计**：将 IR 轮廓叠回原图查漏（手机照用 4 点单应性变换）；查图内矛盾（全模式）及建结差异（模式 A）。
 
 ### Step 4：四命令确定性流水线与 4 层硬门禁（任何模型直接照跑）
@@ -69,14 +69,14 @@ description: >-
 # [Gate 1] IR 数学/拓扑/牌号/层高表/大样硬校验（必须 errors == 0）
 python scripts/validate_ir.py outputs/<case>/ir.json --out outputs/<case>/validation.json
 
-# [Gate 2a] 生成符合公司标准+TSSD 的总装配 DXF 与单张分图（按 Step 1 对齐结果传参）
+# [Gate 2a] 生成符合公司标准+TSSD 的总装配 DXF 与单张分图（按 Step 1 对齐结果传入 --scope / --elements）
 python scripts/render_dxf.py outputs/<case>/ir.json \
   --out outputs/<case>/<case>_v1.dxf --split-sheets \
   --scope all --elements foundation,column,beam,slab,detail \
   --text-size-mode adaptive
 
-# [Gate 2b] 一键程序化 DXF 11 项硬审计（必须 passed == true, failures == 0）
-python scripts/audit_dxf.py outputs/<case>/<case>_v1.dxf --scale 100 --out outputs/<case>/audit.json
+# [Gate 2b] 一键程序化 DXF 15 项硬审计（必须 passed == true, failures == 0；附 --ir 同步核查梁内吊筋零探出）
+python scripts/audit_dxf.py outputs/<case>/<case>_v1.dxf --scale 100 --ir outputs/<case>/ir.json --out outputs/<case>/audit.json
 
 # [P1.5 报告] 生成单文件离线 HTML + Markdown 工程审计报告
 python scripts/render_report.py outputs/<case>/ir.json \

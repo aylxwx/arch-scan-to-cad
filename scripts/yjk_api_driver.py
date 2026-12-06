@@ -15,8 +15,11 @@ yjk_api_driver.py — 路线 2（YJK 9.0 MCP / direct_pipe）与路线 4（YJK A
 from __future__ import annotations
 
 import argparse
+import ast
+import base64
 import json
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +40,11 @@ RUNNER_TEMPLATE = '''#!/usr/bin/env python3
 - 路线 2（外部 Python 3.12 直连）：关闭 YJK Agent 面板 -> 在 YJK 9.0 打开空白工程 -> 用装有 yjk_api 的 Python 3.12 运行本脚本。
 """
 
+import base64
 import json
+import zlib
 
-MODEL_PAYLOAD = json.loads(r"""{payload_json}""")
+MODEL_PAYLOAD = json.loads(zlib.decompress(base64.b64decode("{payload_b64}")).decode("utf-8"))
 
 
 def patch_yjk_api_pipe_alias() -> None:
@@ -54,9 +59,11 @@ def patch_yjk_api_pipe_alias() -> None:
         changed = False
         if isinstance(cfg.get("pipes"), dict):
             pipes = cfg["pipes"]
-            if "yjk-structure" not in pipes and "structure" in pipes:
-                pipes["yjk-structure"] = pipes["structure"]
-                changed = True
+            if "yjk-structure" not in pipes:
+                src_val = pipes.get("yjk_structure_yjks") or pipes.get("structure")
+                if src_val:
+                    pipes["yjk-structure"] = src_val
+                    changed = True
         elif "yjk-structure" not in cfg:
             cfg["yjk-structure"] = "agent.structure"
             changed = True
@@ -175,9 +182,18 @@ def build_in_yjk9(payload: dict) -> dict:
             ]
             pm.create_wall_holes(sf_id, wh_reqs)
 
-        # 自动搜板并对开洞房间设置 0 板厚
+        # 自动搜板并同步开洞（0板厚）、降板高差与局部板洞
         if hasattr(pm, "generate_slab"):
             pm.generate_slab(sf_id)
+        for sl in st.get("slabs", []):
+            if sl.get("room_is_hole") and hasattr(pm, "set_slab_hole"):
+                pm.set_slab_hole(sf_id, sl["xc_mm"], sl["yc_mm"])
+            elif sl.get("room_is_hole") and hasattr(pm, "set_slab_thick"):
+                pm.set_slab_thick(sf_id, sl["xc_mm"], sl["yc_mm"], 0)
+            elif hasattr(pm, "set_slab_thick"):
+                pm.set_slab_thick(sf_id, sl["xc_mm"], sl["yc_mm"], int(sl.get("thickness_mm", 120)))
+            if sl.get("cc_mm") and hasattr(pm, "set_slab_cc"):
+                pm.set_slab_cc(sf_id, sl["xc_mm"], sl["yc_mm"], int(sl["cc_mm"]))
 
         zrc_specs.append({{
             "no": st["story_no"],
@@ -228,9 +244,11 @@ def fix_local_yjk_api_config() -> bool:
     changed = False
     if isinstance(cfg.get("pipes"), dict):
         pipes = cfg["pipes"]
-        if "yjk-structure" not in pipes and "structure" in pipes:
-            pipes["yjk-structure"] = pipes["structure"]
-            changed = True
+        if "yjk-structure" not in pipes:
+            src_val = pipes.get("yjk_structure_yjks") or pipes.get("structure")
+            if src_val:
+                pipes["yjk-structure"] = src_val
+                changed = True
     elif "yjk-structure" not in cfg:
         cfg["yjk-structure"] = "agent.structure"
         changed = True
@@ -243,15 +261,80 @@ def fix_local_yjk_api_config() -> bool:
     return True
 
 
+def _run_live_in_yjk9(payload: dict[str, Any]) -> dict[str, Any]:
+    """安全直连执行路线 2：严禁 exec()，直接调用已安装 yjk_api 完成建模。"""
+    fix_local_yjk_api_config()
+    import yjk_api as yk  # type: ignore
+    from yjk_api.model import ProjectModel  # type: ignore
+
+    client = yk.get_client()
+    pm = ProjectModel(client)
+    col_sec_map = {
+        cs["idx"]: (pm.def_col_sect(kind=3, mat=cs["mat"], b=cs["b_mm"]) if cs["kind"] == 3 else pm.def_col_sect(kind=1, mat=cs["mat"], b=cs["b_mm"], h=cs["h_mm"]))
+        for cs in payload["col_sections"]
+    }
+    col_sec_map = {k: (v["id"] if isinstance(v, dict) and "id" in v else v) for k, v in col_sec_map.items()}
+    beam_sec_map = {bs["idx"]: pm.def_beam_sect(kind=1, mat=bs["mat"], b=bs["b_mm"], h=bs["h_mm"]) for bs in payload["beam_sections"]}
+    beam_sec_map = {k: (v["id"] if isinstance(v, dict) and "id" in v else v) for k, v in beam_sec_map.items()}
+    wall_sec_map = {ws["idx"]: pm.def_wall_sect(kind=1, mat=ws["mat"], b=ws["thick_mm"]) for ws in payload["wall_sections"]}
+    wall_sec_map = {k: (v["id"] if isinstance(v, dict) and "id" in v else v) for k, v in wall_sec_map.items()}
+    wh_def_map = {wh["idx"]: pm.def_wallhole(b=wh["b_mm"], h=wh["h_mm"]) for wh in payload["wall_hole_defs"]}
+    wh_def_map = {k: (v["id"] if isinstance(v, dict) and "id" in v else v) for k, v in wh_def_map.items()}
+
+    zrc_specs = []
+    for st in payload["stories"]:
+        sf = pm.new_stdflr(height=st["height_mm"], dead=5.0, live=2.0, name=st["story_name"])
+        sf_id = sf["id"] if isinstance(sf, dict) and "id" in sf else sf
+        created_nodes = pm.create_nodes(sf_id, [{"x": j["x_mm"], "y": j["y_mm"], "hdiff": j["hdiff_mm"]} for j in st["joints"]])
+        node_ids = [n["id"] if isinstance(n, dict) else n for n in created_nodes]
+        axis_reqs = [{"node1_id": node_ids[ax["jt1_idx"]], "node2_id": node_ids[ax["jt2_idx"]], "name": ax.get("label", "")} for ax in st["axes"]]
+        created_axes = pm.create_axes(sf_id, axis_reqs) if axis_reqs else []
+        axis_ids = [a["id"] if isinstance(a, dict) else a for a in created_axes]
+        grid_reqs = [
+            {"node1_id": node_ids[gr["jt1_idx"]], "node2_id": node_ids[gr["jt2_idx"]], "axis_id": axis_ids[gr["axis_idx"]] if gr["axis_idx"] < len(axis_ids) else 0}
+            for gr in st["grids"]
+        ]
+        created_grids = pm.create_grids(sf_id, grid_reqs) if grid_reqs else []
+        grid_ids = [g["id"] if isinstance(g, dict) else g for g in created_grids]
+        if st["columns"]:
+            pm.create_columns(sf_id, [{"node_id": node_ids[c["jt_idx"]], "sect_id": col_sec_map[c["sect_idx"]], "ecc_x": c["ecc_x_mm"], "ecc_y": c["ecc_y_mm"], "ang": c["rotation_deg"]} for c in st["columns"]])
+        if st["beams"]:
+            pm.create_beams(sf_id, [{"grid_id": grid_ids[b["grid_idx"]], "sect_id": beam_sec_map[b["sect_idx"]], "ecc": b["ecc_mm"], "hdiff1": b["hdiff1_mm"], "hdiff2": b["hdiff2_mm"]} for b in st["beams"]])
+        if st["walls"]:
+            pm.create_walls(sf_id, [{"grid_id": grid_ids[w["grid_idx"]], "sect_id": wall_sec_map[w["sect_idx"]], "ecc": w["ecc_mm"]} for w in st["walls"]])
+        if st["wall_holes"]:
+            pm.create_wall_holes(sf_id, [{"grid_id": grid_ids[wh["grid_idx"]], "sect_id": wh_def_map[wh["sect_idx"]], "ecc": wh["ecc_mm"], "hdiff": wh["hdiff_mm"]} for wh in st["wall_holes"]])
+        if hasattr(pm, "generate_slab"):
+            pm.generate_slab(sf_id)
+        for sl in st.get("slabs", []):
+            if sl.get("room_is_hole") and hasattr(pm, "set_slab_hole"):
+                pm.set_slab_hole(sf_id, sl["xc_mm"], sl["yc_mm"])
+            elif sl.get("room_is_hole") and hasattr(pm, "set_slab_thick"):
+                pm.set_slab_thick(sf_id, sl["xc_mm"], sl["yc_mm"], 0)
+            elif hasattr(pm, "set_slab_thick"):
+                pm.set_slab_thick(sf_id, sl["xc_mm"], sl["yc_mm"], int(sl.get("thickness_mm", 120)))
+            if sl.get("cc_mm") and hasattr(pm, "set_slab_cc"):
+                pm.set_slab_cc(sf_id, sl["xc_mm"], sl["yc_mm"], int(sl["cc_mm"]))
+        zrc_specs.append({"no": st["story_no"], "stdflr_id": sf_id, "level_b": st["level_b_mm"], "height": st["height_mm"], "col_conc": st["col_conc_mpa"], "beam_conc": st["beam_conc_mpa"], "wall_conc": st["wall_conc_mpa"]})
+    pm.create_zrc(zrc_specs)
+    cp = payload["calc_params"]
+    if hasattr(pm, "set_project_para"):
+        pm.set_project_para({"wind_pressure": cp["wind_w0_kn_m2"], "wind_roughness": cp["wind_roughness"], "seismic_intensity": cp["seismic_intensity"], "seismic_group": cp["seismic_group"], "site_class": cp["site_class"], "frame_seismic_grade": cp["frame_seismic_grade"]})
+    pm.refresh()
+    return {"status": "ok", "stories_built": len(zrc_specs)}
+
+
 def export_standalone_yjk_script(model: dict[str, Any], out_script_path: Path) -> Path:
     clean_payload = serialize_normalized_model(model)
-    # 移除冗长的 diagnostics 明细以减小嵌入脚本体积
     slim_payload = {k: v for k, v in clean_payload.items() if k != "diagnostics"}
     payload_str = json.dumps(slim_payload, ensure_ascii=False)
+    payload_b64 = base64.b64encode(zlib.compress(payload_str.encode("utf-8"), level=6)).decode("ascii")
+    safe_proj = str(clean_payload["project_name"]).replace('"""', "'''").replace("\n", " ").replace("\r", " ")
     code = RUNNER_TEMPLATE.format(
-        project_name=clean_payload["project_name"],
-        payload_json=payload_str,
+        project_name=safe_proj,
+        payload_b64=payload_b64,
     )
+    ast.parse(code, filename=str(out_script_path))
     out_script_path.parent.mkdir(parents=True, exist_ok=True)
     out_script_path.write_text(code, encoding="utf-8")
     return out_script_path
@@ -306,9 +389,9 @@ def main() -> None:
         print(f"[NOTICE - 近似取值告知] {ap['item']}: {ap['original']} -> {ap['applied']}")
 
     if args.live:
-        ns: dict[str, Any] = {}
-        exec(out_script.read_text(encoding="utf-8"), ns)
-        res = ns["build_in_yjk9"](ns["MODEL_PAYLOAD"])
+        clean_payload = serialize_normalized_model(model)
+        slim_payload = {k: v for k, v in clean_payload.items() if k != "diagnostics"}
+        res = _run_live_in_yjk9(slim_payload)
         print(f"[OK] 已实时写入 YJK 9.0 实例: {res}")
 
 

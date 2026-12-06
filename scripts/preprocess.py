@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 # Avoid PIL DecompressionBombWarning on legitimate A0 300-DPI blueprints (>100MP)
 Image.MAX_IMAGE_PIXELS = None
@@ -44,16 +44,40 @@ def parse_pages(spec: str, total_pages: int) -> list[int]:
     return [p for p in result if 1 <= p <= total_pages]
 
 
+def _open_image_rgb(path: str | Path) -> Image.Image:
+    """Open an image and honor EXIF orientation tags (crucial for smartphone photos!)."""
+    with Image.open(path) as im:
+        return ImageOps.exif_transpose(im).convert("RGB")
+
+
 def get_embedded_image_sizes(page) -> list[tuple[int, int]]:
-    """Query native pixel dimensions of embedded raster images on a PDF page."""
+    """Query native pixel dimensions of embedded raster images (including inside Form XObjects)."""
     sizes: list[tuple[int, int]] = []
+
+    def _scan_form(form_obj, depth: int = 0) -> None:
+        if depth > 4 or len(sizes) >= 64:
+            return
+        n_sub = pdfium_c.FPDFFormObj_CountObjects(form_obj)
+        for k in range(min(n_sub, 1000)):
+            sub = pdfium_c.FPDFFormObj_GetObject(form_obj, k)
+            tp = pdfium_c.FPDFPageObj_GetType(sub)
+            if tp == pdfium_c.FPDF_PAGEOBJ_IMAGE:
+                wx, hx = pdfium_c.c_uint(0), pdfium_c.c_uint(0)
+                if pdfium_c.FPDFImageObj_GetImagePixelSize(sub, wx, hx):
+                    sizes.append((int(wx.value), int(hx.value)))
+            elif tp == pdfium_c.FPDF_PAGEOBJ_FORM:
+                _scan_form(sub, depth + 1)
+
     n_obj = pdfium_c.FPDFPage_CountObjects(page.raw)
-    for j in range(min(n_obj, 20)):
+    for j in range(min(n_obj, 5000)):
         obj = pdfium_c.FPDFPage_GetObject(page.raw, j)
-        if pdfium_c.FPDFPageObj_GetType(obj) == pdfium_c.FPDF_PAGEOBJ_IMAGE:
+        tp = pdfium_c.FPDFPageObj_GetType(obj)
+        if tp == pdfium_c.FPDF_PAGEOBJ_IMAGE:
             wx, hx = pdfium_c.c_uint(0), pdfium_c.c_uint(0)
             if pdfium_c.FPDFImageObj_GetImagePixelSize(obj, wx, hx):
                 sizes.append((int(wx.value), int(hx.value)))
+        elif tp == pdfium_c.FPDF_PAGEOBJ_FORM:
+            _scan_form(obj, 1)
     return sizes
 
 
@@ -241,7 +265,7 @@ def cmd_render(args: argparse.Namespace) -> None:
 
 
 def cmd_crop(args: argparse.Namespace) -> None:
-    img = Image.open(args.image).convert("RGB")
+    img = _open_image_rgb(args.image)
     w, h = img.size
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -272,7 +296,7 @@ def cmd_crop(args: argparse.Namespace) -> None:
 
 def cmd_axis_bands(args: argparse.Namespace) -> None:
     """Extract top/bottom/left/right axis & dimension strips for 100% grid closure checks."""
-    img = Image.open(args.image).convert("RGB")
+    img = _open_image_rgb(args.image)
     w, h = img.size
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -305,7 +329,7 @@ def cmd_axis_bands(args: argparse.Namespace) -> None:
 
 def cmd_tiles(args: argparse.Namespace) -> None:
     """Slice a region of interest into overlapping high-res tiles + draw a labeled tile map."""
-    img = Image.open(args.image).convert("RGB")
+    img = _open_image_rgb(args.image)
     w, h = img.size
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -3,13 +3,11 @@
 > 切换设备后，新会话先读本文件和 `docs/decisions.md`，即可恢复上下文。
 
 ## 当前状态
-- **当前阶段**：**Phase 3.8（P1/P1.5 转图终局 `ADR-018` `v9`：公司标准图层线形优先 + 语义分层 + 梁板统一模板 + 加粗梁内吊筋 + 强化开洞/扶梯/悬挑 + 节点大样引擎 + 弱模型/跨 Agent 通用护栏与苏格拉底+5Why 自审收官）全量落地并通过全套回归校验！**（同步保持 Phase 4.1 P2 三维建模 `ADR-017` 全绿兼容）
-  - **核心工具链收官升级**：`scripts/render_dxf.py` 全面迁移至公司标准 `图层线形.dxf` 优先 + TSSD 语义图层、`$LTSCALE=10*scale`（`1000.0`）与 `DOTE/DASHED/DASH`、梁板统一实虚模板（边梁/洞口边梁实线，一般内梁虚线）、`COLU`/`COLU_HATCH` 与 `WALL`/`WALL_HATCH` 分离（全 BYLAYER `color=256`）、加粗梁内 `BEAM_ADD` 附加箍筋/吊筋（0 探出梁宽）、强化开洞/扶梯/悬挑板、用户可选自适应/固定字号（`--text-size-mode`/`--text-height-mm`）、前置范围/内容筛选（`--scope`/`--floors`/`--elements` 含新建 `column` 柱图与 `detail` 大样图）及通用实尺节点大样引擎 `render_details_sheet()`；
-  - **弱模型护栏与一键 15 项硬审计**：新增 **`scripts/audit_dxf.py`** 一键 15 项 DXF 自动化审计门禁（含 SHX 净化、`(0,0)` 基线、`width=0.7`、零错写多排筋、BYLAYER 填充、轮廓/填充分离、纯 `LINE` 梁虚实线型、零废弃合并层、加粗 `BEAM_ADD` 及可选 `--ir` 梁宽零探出校验、50mm 板筋、板筋零叠字、图框零重叠、闭合 `FLOOR_HOLE`、加粗大样 `REIN`）；升级 `scripts/validate_ir.py`（全部错误码内置中文 `fix_hint`、新增裸 Unicode `Φ` 拦截与 `details[]`/字号校验）与 `scripts/render_report.py`（新增第七章节点大样转绘清单）；
-  - **通用 Skill 终局加固**：升级 `.agents/skills/arch-scan-to-cad/SKILL.md`、`references/*` 并新增机器可读 `references/layer-standard.json`，固化 4 步前置交互对齐状态机、最小可套用 JSON 片段与「报错码→精确修复」决策表；
-  - **全量回归交付**：`outputs/simple05/simple05_FULL_EXACT_v10.dxf`（23 张图含 6 项 `simple05` 原图实尺大样，已按真实俯视投影落实边梁/洞口边梁「外侧/临洞侧实线、内侧板下虚线」）+ 23 份独立分图 + 固定字号/柱图/剪力墙 `YBZ1` 大样/历史 `simple03` 17 图回归全部通过 15 项硬审计。
-- **最后更新**：2026-12-06
-- **当前目标**：请用户在 AutoCAD 中终检 `outputs/simple05/simple05_FULL_EXACT_v10.dxf`（以及 `outputs/simple04/simple04_upper.ydb` P2 建模成果），确认后执行 `git add/commit/push` 跨设备同步。
+- **当前阶段**：**Phase 4.2（`ADR-019` 第一性原理全仓审查与 Phase A 全部 28 项 P0 缺陷清零已完成并提交；即将一步到位启动 Phase B 架构收敛+自动化测试 + Phase C 高价值工程新功能！）**
+  - **Phase A（P0 全面止血）已验收**：覆盖 `render_dxf.py`、`audit_dxf.py`、`validate_ir.py`、`preprocess.py`、`render_report.py`、`model_core.py`、`build_ydb.py`、`validate_ydb.py`、`pkpm_agent_pack.py`、`yjk_api_driver.py` 及全部 Skill/文档契约同步；已通过合成对抗验证（`1:50/1:100/1:200`、`UNKNOWN`、圆柱 `diameter_mm`、`top_x`/`top_y`、混合墙、三引号防注入、PKPM AST 编译）及 `simple01`（12 根 `KZ1` 全保真 + 0 瞬移墙洞）、`simple04`（Kind 24/25 对齐 + GBK + 独立原始 IR 反演 PASS）、`simple05 v12`（27 图总装 15 项含门禁 15 实测 10,115 处 `BEAM_ADD` 0 探出 + 过滤 `COL_W`/`COL_E` 0 幽灵层）全绿回归。
+  - **上一阶段交付基线**：`outputs/simple05/simple05_FULL_EXACT_v12.dxf`（27 张完整结构图，含西/东区柱图完整 `COLU_DIM` 尺寸与 19 个原图实尺柱配筋大样）。
+- **最后更新**：2026-12-07
+- **当前目标**：完成 Phase A 备份与 Git 提交后，立即一步到位推进 Phase B（`scripts/core/` SSOT 共享内核 + 正式 `ir_schema.json` + 模块化重构 + `model_core` 性能压至 `<2s` + `tests/` pytest 自动化测试套件）与 Phase C（`preprocess.py overlay` 一键叠图、HTML 裁决导出回写 `apply_decisions.py`、加固配筋缺口热力图 `check_capacity_gap.py`、全楼算量 BOM 导出 `export_bom.py`）。
 
 ---
 

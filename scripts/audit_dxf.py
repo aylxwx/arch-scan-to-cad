@@ -5,19 +5,22 @@ Universal Layer-2 Deterministic DXF Quality Auditor (Company 图层线形.dxf + 
 Designed so ANY Agent or LLM can verify generated structural DXF drawings with a single command:
     python scripts/audit_dxf.py <target.dxf> [--scale 100] [--ir <ir.json>] [--out <audit.json>]
 
-Enforces 11 hard engineering gates with actionable Chinese fix hints:
- 1. Global linetype scale ($LTSCALE == 10 * scale) & company linetypes (DOTE, DASHED, DASH)
+Enforces 15 hard engineering gates with actionable Chinese fix hints:
+ 1. Global linetype scale ($LTSCALE == 10 * scale) & company linetypes (DOTE, DASHED, DASH) + exact pattern check
  2. Zero SHX '?' mojibake characters across 100% of TEXT/MTEXT entities
  3. Uniform width_factor == 0.7 on 100% of TEXT entities
  4. Strict Column & Wall outline vs hatch layer separation (0 HATCH on COLU/COLU_TH/COLU_GZ/WALL)
  5. Beam geometry purity (LINE-only on BEAM/BEAM_CON/BEAM_SE/BEAM_SE_CON) & formwork linetype check
  6. Semantic text layer compliance (zero deprecated monolithic layers BEAM_TEXT/SLAB_TEXT/PUB_TEXT/PUB_DIM)
- 7. Additional stirrups & hangers (BEAM_ADD): 100% thickened LWPOLYLINE (const_width >= 15mm) +
-    optional IR-backed zero beam-width protrusion check
- 8. Slab rebar boldness (SLAB_REIN_BOT/TOP const_width >= 45mm) & slab text 2D AABB overlap check
- 9. Multi-sheet PUB_TBOX outer frame zero-overlap check
+ 7. Additional stirrups & hangers (BEAM_ADD): 100% thickened LWPOLYLINE (scale-proportional)
+ 8. Slab rebar boldness (SLAB_REIN_BOT/TOP >= 0.45*scale) & slab text 2D AABB overlap check
+ 9. Multi-sheet PUB_TBOX outer frame zero-overlap check (scale-proportional)
 10. Slab openings (FLOOR_HOLE) closed boundary polyline check
 11. Structural node details (DETL/REIN) boldness & layer integrity check (when present)
+12. Pure (halign=0, valign=0) AutoCAD SHX baseline placement safety
+13. Zero malformed multi-row beam rebar (e.g. 6/6/4%%13225 instead of 16%%13225 6/6/4)
+14. 100% BYLAYER (color=256) on all hatch layers
+15. Optional IR-backed BEAM_ADD zero beam-width protrusion check (single & multi-sheet DXFs)
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ from pathlib import Path
 
 import ezdxf
 
-BAD_SHX_RE = re.compile(r"[Φφ①②③④⑤⑥⑦⑧⑨⑩→←↔≈≤≥·γ]")
+BAD_SHX_RE = re.compile(r"[Φφ∮∅Øøϕ⌀①②③④⑤⑥⑦⑧⑨⑩→←↔≈≤≥·γ]")
 BAD_MULTIROW_RE = re.compile(r"(?:^|[\s;(+])\d+/\d+(?:/\d+)?%%13[0-3]\d+")
 DEPRECATED_LAYERS = {"BEAM_TEXT", "SLAB_TEXT", "PUB_TEXT", "PUB_DIM", "WALL_OPEN", "SLAB_EDGE", "SLAB_HATCH", "FND_STRIP", "FND_ISO", "FND_PILE", "FND_BEAM", "FND_TEXT"}
 OUTLINE_ONLY_LAYERS = {"COLU", "COLU_TH", "COLU_GZ", "WALL"}
@@ -106,15 +109,22 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
     def warn(code: str, msg: str) -> None:
         warnings.append({"code": code, "message": msg})
 
-    # 1. LTSCALE & Company Linetypes
+    # 1. LTSCALE & Company Linetypes (verify BOTH existence and exact pattern arrays!)
+    sf = scale / 100.0
     ltscale = float(doc.header.get("$LTSCALE", 0.0))
     exp_lt = 10.0 * scale
     metrics["ltscale"] = ltscale
     if abs(ltscale - exp_lt) > 1e-2:
         fail("BAD_LTSCALE", f"$LTSCALE={ltscale} != 预期 {exp_lt} (10*scale)", "在 create_base_doc 中设置 $LTSCALE = 10.0 * scale，并加载公司标准 DOTE/DASHED/DASH 线型。")
-    for lt_req in ("DOTE", "DASHED", "DASH"):
+    expected_lt_lens = {"DOTE": 2.42, "DASHED": 0.75, "DASH": 0.35}
+    for lt_req, exp_plen in expected_lt_lens.items():
         if lt_req not in doc.linetypes:
             fail("MISSING_LINETYPE", f"缺少公司标准线型 {lt_req}", "在 create_base_doc 中注册 COMPANY_LINETYPES (DOTE/DASHED/DASH)。")
+        else:
+            lt_obj = doc.linetypes.get(lt_req)
+            plen = next((float(t.value) for t in lt_obj.pattern_tags.tags if t.code == 40), 0.0)
+            if abs(plen - exp_plen) > 0.05:
+                fail("WRONG_LINETYPE_PATTERN", f"线型 {lt_req} 周期长度 {plen:.3f} != 公司标准 {exp_plen:.2f} (可能未覆盖 AutoCAD 默认 ISO 线型)", "先 remove 旧线型再注册公司标准 DOTE/DASHED/DASH 数组。")
 
     # 2. Scan all entities
     layer_counts: Counter = Counter()
@@ -174,19 +184,24 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
         if lyr in BEAM_GEOM_LAYERS and etype != "LINE":
             beam_non_lines += 1
 
+        min_beam_add_w = min(15.0 * sf, 12.0) if sf < 1.0 else 15.0 * sf
+        min_slab_rebar_w = 0.45 * scale
+        min_rein_w = 0.15 * scale
+        min_frame_dim = 250.0 * scale
+
         if lyr == "BEAM_ADD":
             beam_add_total += 1
-            if etype != "LWPOLYLINE" or float(ent.dxf.get("const_width", 0.0)) < 15.0:
+            if etype != "LWPOLYLINE" or float(ent.dxf.get("const_width", 0.0)) < min_beam_add_w:
                 beam_add_thin += 1
 
         if lyr in ("SLAB_REIN_BOT", "SLAB_REIN_TOP"):
             slab_rebar_total += 1
-            if etype != "LWPOLYLINE" or float(ent.dxf.get("const_width", 0.0)) < 45.0:
+            if etype != "LWPOLYLINE" or float(ent.dxf.get("const_width", 0.0)) < min_slab_rebar_w:
                 slab_rebar_thin += 1
 
         if lyr == "REIN" and etype == "LWPOLYLINE":
             rein_total += 1
-            if float(ent.dxf.get("const_width", 0.0)) < 15.0:
+            if float(ent.dxf.get("const_width", 0.0)) < min_rein_w:
                 rein_thin += 1
 
         if lyr == "FLOOR_HOLE" and etype == "LWPOLYLINE":
@@ -203,7 +218,7 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
                 xs = [p[0] for p in pts]
                 ys = [p[1] for p in pts]
                 bw, bh = max(xs) - min(xs), max(ys) - min(ys)
-                if bw > 35000.0 and bh > 35000.0:
+                if bw > min_frame_dim and bh > min_frame_dim:
                     outer_frames.append((min(xs), min(ys), max(xs), max(ys)))
 
     metrics["total_texts"] = total_texts
@@ -254,11 +269,15 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
         else:
             fail("SLAB_TEXT_OVERLAP", f"楼板配筋文字存在 {len(ov_list)} 处重叠（示例: {ov_list[:3]}）", "启用 PlacementManager 避让或切换自适应文字大小模式。")
 
-    # Gate 9: Outer sheet frame zero-overlap (ignore inner 800mm margin border by deduplicating concentric frames)
+    # Gate 9: Outer sheet frame zero-overlap (deduplicate concentric inner borders at any scale)
     dedup_frames: list[tuple[float, float, float, float]] = []
+    min_in_off, max_in_off = 1.0 * scale, 25.0 * scale
     for fr in sorted(outer_frames, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True):
         is_inner = any(
-            abs(fr[0] - of[0] - 800.0) < 50.0 and abs(fr[1] - of[1] - 800.0) < 50.0
+            (min_in_off <= fr[0] - of[0] <= max_in_off)
+            and (min_in_off <= fr[1] - of[1] <= max_in_off)
+            and (min_in_off <= of[2] - fr[2] <= max_in_off)
+            and (min_in_off <= of[3] - fr[3] <= max_in_off)
             for of in dedup_frames
         )
         if not is_inner:
@@ -295,30 +314,65 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
     if non_bylayer_hatches:
         fail("HATCH_NOT_BYLAYER", f"共有 {len(non_bylayer_hatches)} 个 HATCH 未设 color=256 (BYLAYER): {non_bylayer_hatches[:5]}", "调用 set_solid_fill(color=256) 与 set_pattern_fill(..., color=256) 遵循图层色。")
 
-    # Gate 15: Optional IR-backed BEAM_ADD zero beam-width protrusion check (on single-sheet DXFs)
-    if ir_path is not None and ir_path.exists() and beam_add_total > 0 and len(dedup_frames) == 1:
+    # Gate 15: IR-backed BEAM_ADD zero beam-width protrusion check (works on BOTH single-sheet AND combined multi-sheet DXFs!)
+    metrics["beam_add_protrusion_checked"] = False
+    if ir_path is not None and ir_path.exists() and beam_add_total > 0 and dedup_frames:
         ir_data = json.loads(ir_path.read_text(encoding="utf-8"))
-        beams_all = []
+        # Precompute per-floor normalized beam segments in floor-local coordinates shifted by (-min_x, -min_y)
+        floor_beams: list[tuple[str, float, float, list[tuple[str, float, float, float, float]]]] = []
         for fl in ir_data.get("floors", []):
             grid = fl.get("grid", {})
-            xm = {str(a["label"]): float(a["coord_mm"]) for a in grid.get("x_axes", [])}
-            ym = {str(a["label"]): float(a["coord_mm"]) for a in grid.get("y_axes", [])}
+            x_axes = grid.get("x_axes", [])
+            y_axes = grid.get("y_axes", [])
+            if not x_axes or not y_axes:
+                continue
+            xm = {str(a["label"]): float(a["coord_mm"]) for a in x_axes}
+            ym = {str(a["label"]): float(a["coord_mm"]) for a in y_axes}
+            min_xf, min_yf = min(xm.values()), min(ym.values())
+            fl_bms: list[tuple[str, float, float, float, float]] = []
             for bm in fl.get("beams", []):
-                if bm.get("separate_subplan") or not bm.get("axis_line"):
+                if bm.get("separate_subplan"):
                     continue
-                al = bm["axis_line"]
                 b_mm = float((bm.get("centralized") or {}).get("b_mm", 300.0))
+                if bm.get("start_grid") and bm.get("end_grid"):
+                    sg, eg = bm["start_grid"], bm["end_grid"]
+                    if str(sg.get("x")) in xm and str(sg.get("y")) in ym and str(eg.get("x")) in xm and str(eg.get("y")) in ym:
+                        x0 = xm[str(sg["x"])] + float(sg.get("dx_mm", 0.0)) - min_xf
+                        y0 = ym[str(sg["y"])] + float(sg.get("dy_mm", 0.0)) - min_yf
+                        x1 = xm[str(eg["x"])] + float(eg.get("dx_mm", 0.0)) - min_xf
+                        y1 = ym[str(eg["y"])] + float(eg.get("dy_mm", 0.0)) - min_yf
+                        if abs(y1 - y0) <= 5.0:
+                            fl_bms.append(("H", min(x0, x1), max(x0, x1), 0.5 * (y0 + y1), b_mm))
+                        elif abs(x1 - x0) <= 5.0:
+                            fl_bms.append(("V", min(y0, y1), max(y0, y1), 0.5 * (x0 + x1), b_mm))
+                    continue
+                al = bm.get("axis_line") or {}
                 off = float(al.get("offset_mm", 0.0))
                 es, ee = float(al.get("extend_start_mm", 0.0)), float(al.get("extend_end_mm", 0.0))
                 if al.get("type") == "horizontal" and str(al.get("axis")) in ym and str(al.get("from")) in xm and str(al.get("to")) in xm:
-                    y0 = ym[str(al["axis"])] + off
-                    x0, x1 = sorted([xm[str(al["from"])] - es, xm[str(al["to"])] + ee])
-                    beams_all.append(("H", x0, x1, y0, b_mm))
+                    y0 = ym[str(al["axis"])] + off - min_yf
+                    x0, x1 = sorted([xm[str(al["from"])] - es - min_xf, xm[str(al["to"])] + ee - min_xf])
+                    fl_bms.append(("H", x0, x1, y0, b_mm))
                 elif al.get("type") == "vertical" and str(al.get("axis")) in xm and str(al.get("from")) in ym and str(al.get("to")) in ym:
-                    x0 = xm[str(al["axis"])] + off
-                    y0, y1 = sorted([ym[str(al["from"])] - es, ym[str(al["to"])] + ee])
-                    beams_all.append(("V", y0, y1, x0, b_mm))
+                    x0 = xm[str(al["axis"])] + off - min_xf
+                    y0, y1 = sorted([ym[str(al["from"])] - es - min_yf, ym[str(al["to"])] + ee - min_yf])
+                    fl_bms.append(("V", y0, y1, x0, b_mm))
+            if fl_bms:
+                floor_beams.append((str(fl.get("name", fl.get("floor_id", ""))), min_xf, min_yf, fl_bms))
+
+        # Match each sheet frame to its owning floor via TITL text inside frame (fallback: all floors in local coords)
+        frame_titles: dict[int, str] = {}
+        for ent in msp.query("TEXT"):
+            if ent.dxf.layer == "TITL":
+                tx, ty = float(ent.dxf.insert.x), float(ent.dxf.insert.y)
+                for fi, (fx0, fy0, fx1, fy1) in enumerate(dedup_frames):
+                    if fx0 <= tx <= fx1 and fy0 <= ty <= fy1:
+                        frame_titles[fi] = frame_titles.get(fi, "") + " " + str(ent.dxf.text)
+                        break
+
+        margin_l_sh, margin_b_sh = 6500.0 * sf, 9500.0 * sf
         prot_cnt = 0
+        checked_cnt = 0
         for ent in msp.query("LWPOLYLINE"):
             if ent.dxf.layer != "BEAM_ADD":
                 continue
@@ -328,22 +382,45 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
             cw = float(ent.dxf.get("const_width", 0.0))
             xs, ys = [p[0] for p in pts], [p[1] for p in pts]
             mx, my = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
+            # Locate enclosing sheet frame -> convert BEAM_ADD into sheet's (0,0)-based floor local coords!
+            host_fi = None
+            for fi, (fx0, fy0, fx1, fy1) in enumerate(dedup_frames):
+                if fx0 <= mx <= fx1 and fy0 <= my <= fy1:
+                    host_fi = fi
+                    break
+            if host_fi is None:
+                continue
+            checked_cnt += 1
+            fx0, fy0, _, _ = dedup_frames[host_fi]
+            loc_ox = fx0 + margin_l_sh
+            loc_oy = fy0 + margin_b_sh
+            lmx, lmy = mx - loc_ox, my - loc_oy
+            lxmin, lxmax = min(xs) - loc_ox, max(xs) - loc_ox
+            lymin, lymax = min(ys) - loc_oy, max(ys) - loc_oy
+
+            ftitle = frame_titles.get(host_fi, "")
+            cand_floors = [fb for fb in floor_beams if fb[0] and fb[0] in ftitle] or floor_beams
             ok = False
-            for ori, a0, a1, c0, b_mm in beams_all:
-                half = b_mm * 0.5 + 1.0
-                if ori == "H" and a0 - 400 <= mx <= a1 + 400 and abs(my - c0) <= half:
-                    if (min(ys) - cw * 0.5) >= (c0 - half) and (max(ys) + cw * 0.5) <= (c0 + half):
-                        ok = True
-                        break
-                elif ori == "V" and a0 - 400 <= my <= a1 + 400 and abs(mx - c0) <= half:
-                    if (min(xs) - cw * 0.5) >= (c0 - half) and (max(xs) + cw * 0.5) <= (c0 + half):
-                        ok = True
-                        break
+            for _, _, _, fl_bms in cand_floors:
+                for ori, a0, a1, c0, b_mm in fl_bms:
+                    half = b_mm * 0.5 + 1.0
+                    if ori == "H" and a0 - 400 <= lmx <= a1 + 400 and abs(lmy - c0) <= half:
+                        if (lymin - cw * 0.5) >= (c0 - half) and (lymax + cw * 0.5) <= (c0 + half):
+                            ok = True
+                            break
+                    elif ori == "V" and a0 - 400 <= lmy <= a1 + 400 and abs(lmx - c0) <= half:
+                        if (lxmin - cw * 0.5) >= (c0 - half) and (lxmax + cw * 0.5) <= (c0 + half):
+                            ok = True
+                            break
+                if ok:
+                    break
             if not ok:
                 prot_cnt += 1
+        metrics["beam_add_protrusion_checked"] = checked_cnt > 0
+        metrics["beam_add_protrusion_checked_count"] = checked_cnt
         metrics["beam_add_protrusions"] = prot_cnt
         if prot_cnt > 0:
-            fail("BEAM_ADD_PROTRUDES", f"检出 {prot_cnt}/{beam_add_total} 处附加箍筋或吊筋超出梁宽！", "收紧 tick_half <= 0.5*b_mm - 35 与吊筋 hh <= 0.5*b_mm - 40。")
+            fail("BEAM_ADD_PROTRUDES", f"检出 {prot_cnt}/{checked_cnt} 处附加箍筋或吊筋超出梁宽！", "收紧 tick_half <= 0.5*b_mm - 35 与吊筋 hh <= 0.5*b_mm - 40。")
 
     metrics["layer_summary"] = dict(sorted(layer_counts.items()))
     passed = len(failures) == 0

@@ -29,9 +29,41 @@ def _fmt_rebar_cn(spec: str | None) -> str:
         lambda m: f"{sum(int(x) for x in m.group(1).split('/'))}{m.group(2)}-{m.group(3)} {m.group(1)}",
         s,
     )
-    for g, sym in (("HPB235-", "Φ"), ("HPB300-", "Φ"), ("HRB335-", "ΦⅡ"), ("HRB400E-", "ΦⅢ"), ("HRB400-", "ΦⅢ"), ("HRB500-", "ΦⅣ")):
+    for g, sym in (("HPB235-", "Φ"), ("HPB300-", "Φ"), ("HRB335-", "ΦⅡ"), ("HRB400E-", "ΦⅢ"), ("HRB400-", "ΦⅢ"), ("HRB500-", "ΦⅣ"), ("CRB_OLD-", "Φb"), ("UNKNOWN-", "?[待核]")):
         s = s.replace(g, sym)
     return s
+
+
+def _safe_fmt_elev(val) -> str:
+    if val is None or val == "":
+        return "-"
+    try:
+        fv = float(val)
+        return "±0.000" if abs(fv) < 1e-4 else f"{fv:.3f}"
+    except (TypeError, ValueError):
+        return str(val)
+
+
+def _safe_fmt_h(val) -> str:
+    if val is None or val == "" or val == "-":
+        return "-"
+    try:
+        return f"{float(val):.3f}"
+    except (TypeError, ValueError):
+        return str(val)
+
+
+def _safe_sort_stories_desc(stories: list[dict]) -> list[dict]:
+    parsed = []
+    for s in stories:
+        v = s.get("struct_elev_m", s.get("elev_m"))
+        try:
+            parsed.append(float(v) if v not in (None, "") else None)
+        except (TypeError, ValueError):
+            parsed.append(None)
+    if all(p is not None for p in parsed):
+        return [s for _, s in sorted(zip(parsed, stories), key=lambda pair: pair[0], reverse=True)]
+    return list(reversed(stories))
 
 
 def _orig_tag_sort_key(tag: str) -> tuple[int, str]:
@@ -63,8 +95,10 @@ def _collect_orig_slab_rebar_tables(ir: dict) -> list[dict]:
                     continue
                 sp = _fmt_rebar_cn(nb.get("spec"))
                 sc = "边支座" if nb.get("support_type") == "exterior" else "内支座"
-                l_mm = int(round(float(nb.get("left_mm", nb.get("len_mm", 0.0)))))
-                r_mm = int(round(float(nb.get("right_mm", nb.get("len_mm", 0.0)))))
+                l_raw = nb.get("left_mm") if nb.get("left_mm") is not None else nb.get("len_mm")
+                r_raw = nb.get("right_mm") if nb.get("right_mm") is not None else nb.get("len_mm")
+                l_mm = int(round(float(l_raw))) if l_raw is not None else 0
+                r_mm = int(round(float(r_raw))) if r_raw is not None else 0
                 ls = f"{max(l_mm, r_mm)}" if sc == "边支座" else f"{l_mm}/{r_mm}"
                 neg_map.setdefault(ot, (sp, sc, ls))
         if neg_map or panel_map:
@@ -81,12 +115,17 @@ def _collect_orig_slab_rebar_tables(ir: dict) -> list[dict]:
 def img_to_data_uri(path_str: str | None, base_dir: Path) -> str:
     if not path_str:
         return ""
-    p = Path(path_str)
+    raw_p = Path(path_str)
+    p = raw_p
     if not p.is_absolute():
-        p = base_dir / p
+        cand = base_dir / raw_p
+        p = cand if cand.exists() else raw_p
     if not p.exists():
+        import sys
+        print(f"[report-warn] 证据截图路径不存在，已跳过: {path_str}", file=sys.stderr)
         return ""
-    mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+    ext = p.suffix.lower()
+    mime = {".png": "image/png", ".webp": "image/webp", ".gif": "image/gif"}.get(ext, "image/jpeg")
     b64 = base64.b64encode(p.read_bytes()).decode("ascii")
     return f"data:{mime};base64,{b64}"
 
@@ -160,7 +199,7 @@ def render_markdown(ir: dict) -> str:
         else "`[ ] 按平面为准`  `[ ] 按详图/表为准`  `[ ] 现场实测核实`"
     )
 
-    rcls = meta.get("proposed_retrofit_class", "C")
+    rcls = str(meta.get("proposed_retrofit_class") or "C").strip().upper()
     cls_desc = meta.get(
         "retrofit_class_short",
         f"{rcls}类 / {'40年 · GB 50023 B类鉴定' if rcls == 'B' else ('30年 · GB 50023 A类鉴定' if rcls == 'A' else '50年 · 现行全文强制通用规范')}",
@@ -220,11 +259,7 @@ def render_markdown(ir: dict) -> str:
 
     story_tbl = ir.get("story_table")
     if story_tbl and story_tbl.get("stories"):
-        st_rows = list(story_tbl["stories"])
-        if all(s.get("struct_elev_m") is not None for s in st_rows):
-            st_rows = sorted(st_rows, key=lambda s: float(s["struct_elev_m"]), reverse=True)
-        else:
-            st_rows = list(reversed(st_rows))
+        st_rows = _safe_sort_stories_desc(list(story_tbl["stories"]))
         lines += [
             "",
             f"### {story_tbl.get('title', '结构层高及混凝土强度等级表')}",
@@ -232,12 +267,9 @@ def render_markdown(ir: dict) -> str:
             "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
         ]
         for st in st_rows:
-            ae = st.get("arch_elev_m")
-            se = st.get("struct_elev_m")
-            sh = st.get("story_height_m")
-            ae_s = ("±0.000" if abs(float(ae)) < 1e-4 else f"{float(ae):.3f}") if ae not in (None, "") else "-"
-            se_s = ("±0.000" if abs(float(se)) < 1e-4 else f"{float(se):.3f}") if se not in (None, "") else "-"
-            sh_s = f"{float(sh):.3f}" if sh not in (None, "", "-") else "-"
+            ae_s = _safe_fmt_elev(st.get("arch_elev_m"))
+            se_s = _safe_fmt_elev(st.get("struct_elev_m", st.get("elev_m")))
+            sh_s = _safe_fmt_h(st.get("story_height_m"))
             lines.append(
                 f"| **{st.get('story', '')}** | `{ae_s}` | **`{se_s}`** | `{sh_s}` | `{st.get('wall_concrete', '-') or '-'}` | `{st.get('column_concrete', '-') or '-'}` | `{st.get('beam_slab_concrete', '-') or '-'}` | {st.get('drop_note', '-') or '-'} |"
             )
@@ -411,7 +443,7 @@ def render_html(ir: dict, base_dir: Path) -> str:
         )
 
     diff_cards = []
-    for d in ir.get("arch_struct_diffs", []):
+    for d_idx, d in enumerate(ir.get("arch_struct_diffs", [])):
         lbl, col = risk_badge(d.get("risk", "medium"))
         a_uri = img_to_data_uri(d.get("arch_crop"), base_dir)
         s_uri = img_to_data_uri(d.get("struct_crop"), base_dir)
@@ -419,23 +451,24 @@ def render_html(ir: dict, base_dir: Path) -> str:
         if a_uri or s_uri:
             imgs_html = "<div class='img-pair'>"
             if a_uri:
-                a_cap = esc(d.get("arch_caption", "比对原图 A"))
+                a_cap = esc(str(d.get("arch_caption") or "比对原图 A"))
                 imgs_html += f"<figure><figcaption>{a_cap}</figcaption><img src='{a_uri}' alt='evidence_a'/></figure>"
             if s_uri:
-                s_cap = esc(d.get("struct_caption", "比对原图 B"))
+                s_cap = esc(str(d.get("struct_caption") or "比对原图 B"))
                 imgs_html += f"<figure><figcaption>{s_cap}</figcaption><img src='{s_uri}' alt='evidence_b'/></figure>"
             imgs_html += "</div>"
         det_a = d.get("arch_detail") or d.get("evidence_a") or ""
         det_b = d.get("struct_detail") or d.get("evidence_b") or ""
-        code_id = esc(str(d.get("code", "DIFF")))
+        code_id = esc(str(d.get("code") or "DIFF"))
+        radio_name = f"diff_{d_idx}_{code_id}"
         radios_html = (
-            f'<label><input type="radio" name="{code_id}" value="arch"> 以建为准</label>'
-            f'<label><input type="radio" name="{code_id}" value="struct"> 以结为准</label>'
-            f'<label><input type="radio" name="{code_id}" value="field" checked> 现场实测核实</label>'
+            f'<label><input type="radio" name="{radio_name}" value="arch"> 以建为准</label>'
+            f'<label><input type="radio" name="{radio_name}" value="struct"> 以结为准</label>'
+            f'<label><input type="radio" name="{radio_name}" value="field" checked> 现场实测核实</label>'
             if has_arch
-            else f'<label><input type="radio" name="{code_id}" value="plan"> 按平面为准</label>'
-            f'<label><input type="radio" name="{code_id}" value="detail"> 按详图/表为准</label>'
-            f'<label><input type="radio" name="{code_id}" value="field" checked> 现场实测核实</label>'
+            else f'<label><input type="radio" name="{radio_name}" value="plan"> 按平面为准</label>'
+            f'<label><input type="radio" name="{radio_name}" value="detail"> 按详图/表为准</label>'
+            f'<label><input type="radio" name="{radio_name}" value="field" checked> 现场实测核实</label>'
         )
         diff_cards.append(f"""
         <div class="diff-card" style="border-left: 5px solid {col};">
@@ -514,20 +547,13 @@ def render_html(ir: dict, base_dir: Path) -> str:
     story_tbl_html = ""
     story_tbl = ir.get("story_table")
     if story_tbl and story_tbl.get("stories"):
-        st_rows = list(story_tbl["stories"])
-        if all(s.get("struct_elev_m") is not None for s in st_rows):
-            st_rows = sorted(st_rows, key=lambda s: float(s["struct_elev_m"]), reverse=True)
-        else:
-            st_rows = list(reversed(st_rows))
+        st_rows = _safe_sort_stories_desc(list(story_tbl["stories"]))
         st_trs = []
         div_st = str(story_tbl.get("divider_after_story", ""))
         for st in st_rows:
-            ae = st.get("arch_elev_m")
-            se = st.get("struct_elev_m")
-            sh = st.get("story_height_m")
-            ae_s = ("±0.000" if abs(float(ae)) < 1e-4 else f"{float(ae):.3f}") if ae not in (None, "") else "-"
-            se_s = ("±0.000" if abs(float(se)) < 1e-4 else f"{float(se):.3f}") if se not in (None, "") else "-"
-            sh_s = f"{float(sh):.3f}" if sh not in (None, "", "-") else "-"
+            ae_s = _safe_fmt_elev(st.get("arch_elev_m"))
+            se_s = _safe_fmt_elev(st.get("struct_elev_m", st.get("elev_m")))
+            sh_s = _safe_fmt_h(st.get("story_height_m"))
             row_style = ' style="border-top:2.5px solid #c026d3;"' if (div_st and str(st.get("story", "")) == div_st) else ""
             st_trs.append(
                 f"<tr{row_style}>"
@@ -559,7 +585,7 @@ def render_html(ir: dict, base_dir: Path) -> str:
         else ""
     )
 
-    rcls = meta.get("proposed_retrofit_class", "C")
+    rcls = str(meta.get("proposed_retrofit_class") or "C").strip().upper()
     cls_desc = meta.get(
         "retrofit_class_short",
         f"{rcls} 类（{'40年 · GB 50023 B类抗震鉴定' if rcls == 'B' else ('30年 · GB 50023 A类抗震鉴定' if rcls == 'A' else '50年 · 现行全文强制通用规范')}）",

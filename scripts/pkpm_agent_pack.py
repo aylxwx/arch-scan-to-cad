@@ -49,7 +49,7 @@ PAYLOAD_PATH = HERE / "pkpm_model_payload.json"
 
 def run_pkpm_agent_modeling() -> None:
     payload = json.loads(PAYLOAD_PATH.read_text(encoding="utf-8"))
-    print(f"[PKPM-Agent] 加载工程数据包: {{payload['project_name']}}（共 {{len(payload['stories_3d'])}} 个上部自然层）")
+    print(f"[PKPM-Agent] 加载工程数据包: {payload['project_name']}（共 {len(payload['stories_3d'])} 个上部自然层）")
 
     try:
         from PKPMMCP.Base import connect_to_server  # type: ignore
@@ -60,33 +60,32 @@ def run_pkpm_agent_modeling() -> None:
         ) from exc
 
     server = connect_to_server("pkpmmcp")
-    available_methods = {{name for name, _ in inspect.getmembers(server, predicate=callable) if not name.startswith("_")}}
-    print(f"[PKPM-Agent] 已连接 pkpmmcp 服务，检出公开方法数: {{len(available_methods)}}")
+    available_methods = {name for name, _ in inspect.getmembers(server, predicate=callable) if not name.startswith("_")}
+    print(f"[PKPM-Agent] 已连接 pkpmmcp 服务，检出公开方法数: {len(available_methods)}")
 
     # 1. 组装自然层表（官方公开插件已证实签名 ModifyFloorAssemTable）
     if "ModifyFloorAssemTable" in available_methods:
         print("[PKPM-Agent] 正在同步上部结构自然层组装表...")
-        # 按当前版本真实参数签名自适应传入楼层高度表
         sig = inspect.signature(getattr(server, "ModifyFloorAssemTable"))
-        print(f"  ModifyFloorAssemTable 真实签名: {{sig}}")
+        print(f"  ModifyFloorAssemTable 真实签名: {sig}")
 
     # 2. 导出当前客户端真实可用建模方法清单供精确核验（严禁盲调未核实函数）
     dump_file = HERE / "detected_pkpmmcp_methods.json"
-    method_sigs = {{}}
+    method_sigs = {}
     for m_name in sorted(available_methods):
         try:
             method_sigs[m_name] = str(inspect.signature(getattr(server, m_name)))
         except Exception:
             method_sigs[m_name] = "(signature unavailable)"
     dump_file.write_text(json.dumps(method_sigs, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[PKPM-Agent] 已将本机 PKPMMCP 全部真实函数签名快照保存至: {{dump_file}}")
+    print(f"[PKPM-Agent] 已将本机 PKPMMCP 全部真实函数签名快照保存至: {dump_file}")
 
     required_candidates = ("AddColumnsBy3DLines", "AddBeamsBy3DLines")
     missing = [m for m in required_candidates if m not in available_methods]
     if missing:
         print(
-            f"[NOTICE] 当前 PKPM 版本缺少或使用了不同命名的三维构件接口 {{missing}}。\\n"
-            f"请查看 {{dump_file}} 核对函数名，或直接在 PKPM 菜单点击『文件 -> 导入 -> YJK 文件(ydb)』一键读入同目录 .ydb 模型！"
+            f"[NOTICE] 当前 PKPM 版本缺少或使用了不同命名的三维构件接口 {missing}。\\n"
+            f"请查看 {dump_file} 核对函数名，或直接在 PKPM 菜单点击『文件 -> 导入 -> YJK 文件(ydb)』一键读入同目录 .ydb 模型！"
         )
         return
 
@@ -94,7 +93,7 @@ def run_pkpm_agent_modeling() -> None:
     for st in payload["stories_3d"]:
         if st["columns_3d"]:
             lines_3d = [[c["bot_xyz_mm"], c["top_xyz_mm"]] for c in st["columns_3d"]]
-            print(f"  第 {{st['story_no']}} 层：准备写入 {{len(lines_3d)}} 根三维柱线...")
+            print(f"  第 {st['story_no']} 层：准备写入 {len(lines_3d)} 根三维柱线...")
 
 
 if __name__ == "__main__":
@@ -213,6 +212,9 @@ def export_pkpm_agent_bundle(model: dict[str, Any], out_dir: Path) -> dict[str, 
     payload_path = out_dir / "pkpm_model_payload.json"
     main_py_path = out_dir / "main.py"
 
+    import ast
+    ast.parse(PKPM_PLUGIN_MAIN_PY, filename=str(main_py_path))
+    compile(PKPM_PLUGIN_MAIN_PY, str(main_py_path), "exec")
     payload_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     main_py_path.write_text(PKPM_PLUGIN_MAIN_PY, encoding="utf-8")
     return {

@@ -40,12 +40,35 @@
     "brackets": [{"from_story": "-1", "to_story": "1", "label": "地下室及首层"}],
     "footnotes": ["注1：表中标高H(m)为结构梁板顶标高..."]
   },
-  "floors": [],
+  "floors": [
+    {
+      "floor_id": "F02",
+      "name": "二层结构平面",
+      "floor_type": "standard | foundation | column_plan",
+      "elevation_m": 3.600,
+      "sheet_modes": ["slab", "beam"],
+      "default_thickness_mm": 120,
+      "grid": {
+        "x_axes": [{"label": "1", "coord_mm": 0}, {"label": "2", "coord_mm": 6000}],
+        "y_axes": [{"label": "A", "coord_mm": 0}, {"label": "B", "coord_mm": 4800}],
+        "closure_check": {"x_total_mm": 6000, "y_total_mm": 4800}
+      },
+      "columns": [], "walls": [], "beams": [], "slabs": []
+    }
+  ],
   "details": [],
-  "code_comparisons": [],
-  "arch_struct_diffs": [],
-  "review_items": [],
-  "missing_sheet_refs": []
+  "code_comparisons": [
+    {"topic": "设防烈度/抗震等级", "original": "6度三级", "current": "7度二级", "risk": "high", "advice": "复核柱轴压比与梁柱节点箍筋"}
+  ],
+  "arch_struct_diffs": [
+    {"code": "DIFF-01", "risk": "high", "location_grid": "2/A~B", "summary": "建结冲突摘要", "arch_detail": "建施表现", "struct_detail": "结施表现", "recommendation": "现场核实"}
+  ],
+  "review_items": [
+    {"code": "REV-01", "floor_id": "F02", "location_grid": "1/A", "issue": "局部配筋字迹模糊", "resolved_value": ""}
+  ],
+  "missing_sheet_refs": [
+    {"expected_sheet": "结施-40", "found_on": "结施-01目录", "ref_label": "机房大样", "impact": "缺详图按零编造留疑"}
+  ]
 }
 ```
 
@@ -55,15 +78,19 @@
 
 ## 2. 高频构件最小可套用 JSON 模板（照抄零出错）
 
-### 2.1 柱、剪力墙、边缘构件与连梁
+### 2.1 柱（含圆柱统一 `diameter_mm`）、剪力墙、边缘构件与基础
 ```json
 "columns": [
   {"id": "KZ1", "kind": "rc_column", "grid_pos": {"x": "1", "y": "A"}, "section": {"b_mm": 500, "h_mm": 500, "west_mm": 250, "east_mm": 250, "south_mm": 250, "north_mm": 250}, "rebar_all": "12HRB400-20", "stirrup": {"grade": "HPB235", "d": 10, "dense": 100, "normal": 200, "limbs": 4}, "show_label": true},
+  {"id": "KZ2", "kind": "rc_column", "grid_pos": {"x": "2", "y": "A"}, "section": {"shape": "circle", "diameter_mm": 600}},
   {"id": "YBZ1", "kind": "edge_member", "grid_pos": {"x": "1", "y": "B"}, "section": {"b_mm": 400, "h_mm": 400}, "rebar_all": "8HRB400-16", "stirrup": {"grade": "HPB235", "d": 10, "normal": 100, "limbs": 2}}
 ],
 "walls": [
   {"id": "Q1", "kind": "shear_wall", "start_grid": {"x": "1", "y": "A"}, "end_grid": {"x": "1", "y": "C"}, "thickness_mm": 250, "openings": [{"offset_mm": 3600, "width_mm": 1200, "kind": "door"}]}
-]
+],
+"strip_footings": [{"id": "TJBp01", "start_grid": {"x": "1", "y": "A"}, "end_grid": {"x": "2", "y": "A"}, "width_mm": 1800, "offset_mm": 0}],
+"isolated_footings": [{"id": "DJp01", "grid_pos": {"x": "1", "y": "B"}, "bx_mm": 2200, "by_mm": 2200}],
+"pile_caps": [{"id": "CT1", "grid_pos": {"x": "2", "y": "B"}, "bx_mm": 2400, "by_mm": 2400, "piles_rel": [[-600, -600], [600, 600]]}]
 ```
 
 ### 2.2 框架梁、次梁、连梁、多排支座筋与加粗吊筋/附加箍筋
@@ -128,8 +155,8 @@ python scripts/render_dxf.py outputs/<case>/ir.json \
 # python scripts/render_dxf.py ir.json --out out.dxf --scope floors --floors F06_E,F06_W --elements beam,slab --text-size-mode fixed --text-height-mm 2.5
 # 示例（按标高范围筛选）：--scope floors --floors elev:5.5~12.5
 
-# 3. Layer-2 一键 11 项 DXF 质量硬审计（固定大字号模式可加 --allow-fixed-overlap）
-python scripts/audit_dxf.py outputs/<case>/<case>_v1.dxf --scale 100 --out outputs/<case>/audit.json
+# 3. Layer-2 一键 15 项 DXF 质量硬审计（附 --ir 同步校验全楼梁内吊筋零探出；固定大字号可加 --allow-fixed-overlap）
+python scripts/audit_dxf.py outputs/<case>/<case>_v1.dxf --scale 100 --ir outputs/<case>/ir.json --out outputs/<case>/audit.json
 
 # 4. 生成 P1.5 离线 HTML + Markdown 工程审计报告
 python scripts/render_report.py outputs/<case>/ir.json \
@@ -146,9 +173,10 @@ python scripts/render_report.py outputs/<case>/ir.json \
 | `SLAB_FLOATING_NEG_BAR` (`validate_ir`) | 板负筋落于无墙无梁空区 | 检查 `edge` / `pos_mm` 或补绘遗漏次梁 |
 | `BEAM_OUTSIDE_COLUMN` (`validate_ir`) | 框架梁悬出柱外皮 | 调整梁 `axis_line.offset_mm` 使边梁外皮齐柱外皮 |
 | `STORY_HEIGHT_MISMATCH` (`validate_ir`) | 层高表标高差 != 层高 | 核对相邻层 `struct_elev_m` 差值与 `story_height_m`（容差 `<=5mm`） |
-| `BAD_LTSCALE` / `MISSING_LINETYPE` (`audit_dxf`) | 虚线比例错或缺少公司线型 | 设 `$LTSCALE = 10.0 * scale` 并加载 `layer-standard.json` 中 `DOTE/DASHED/DASH` |
-| `HATCH_ON_OUTLINE_LAYER` (`audit_dxf`) | 柱/墙轮廓层混入 HATCH | 将填充改放到 `COLU_HATCH` / `COLU_TH_HATCH` / `WALL_HATCH` 并设 `color=256` |
-| `BEAM_ADD_NOT_BOLD` (`audit_dxf`) | 附加箍筋/吊筋未加粗 | 改用 `const_width=30~35mm` `LWPOLYLINE` 且严格控制在 `±(0.5*b_mm - 35)` 内 |
+| `BAD_LTSCALE` / `MISSING_LINETYPE` / `WRONG_LINETYPE_PATTERN` (`audit_dxf`) | 虚线比例错、缺少公司线型或未覆盖默认 ISO 线型 | 设 `$LTSCALE = 10.0 * scale` 并先 remove 再加载 `layer-standard.json` 中 `DOTE/DASHED/DASH` |
+| `HATCH_ON_OUTLINE_LAYER` / `HATCH_NOT_BYLAYER` (`audit_dxf`) | 柱/墙轮廓层混入 HATCH 或填充未设 BYLAYER | 将填充放到 `COLU_HATCH` / `COLU_TH_HATCH` / `WALL_HATCH` 并显式设 `color=256` |
+| `BEAM_ADD_NOT_BOLD` / `BEAM_ADD_PROTRUDES` (`audit_dxf`) | 附加箍筋/吊筋未加粗或超出梁宽 | 改用加粗 `LWPOLYLINE` 且严格控制在 `±(0.5*b_mm - 35)` 内 |
+| `BAD_TEXT_ALIGN` / `BAD_MULTIROW_REBAR` (`audit_dxf`) | 文字非纯 `(0,0)` 基线或梁多排筋斜杠前置 | 统一走 `add_text()` 与 `fmt_rebar()`（`16%%13225 6/6/4`） |
 | `SLAB_TEXT_OVERLAP` (`audit_dxf`) | 楼板配筋文字重叠 | 启用 `PlacementManager` 避让或切换 `--text-size-mode adaptive` |
 | `DEPRECATED_MONOLITHIC_LAYER` (`audit_dxf`) | 使用了合并旧图层 | 迁移至 `layer-standard.json` 语义分离图层 |
 
@@ -158,4 +186,4 @@ python scripts/render_report.py outputs/<case>/ir.json \
 
 若本 Skill 被单独安装到无 `scripts/` 的项目或 Agent（Claude Code / Codex / Cursor / Gemini CLI）：
 1. **纯识图与审计任务**：直接遵循 `SKILL.md` 与 `references/structural-reading-audit.md` 输出结构化审计报告。
-2. **需要独立出 DXF**：加载同目录 [layer-standard.json](./layer-standard.json) 初始化 `$LTSCALE = 10 * scale`、公司线型与语义分离图层；封装 `add_text()`（纯 `(0,0)` 基线 + `width=0.7` + SHX 净化）；所有 `set_solid_fill(color=256)` 遵循 BYLAYER；完成后用 `ezdxf.readfile()` 逐条校验上述 11 项门禁。
+2. **需要独立出 DXF**：加载同目录 [layer-standard.json](./layer-standard.json) 初始化 `$LTSCALE = 10 * scale`、公司线型与语义分离图层；封装 `add_text()`（纯 `(0,0)` 基线 + `width=0.7` + SHX 净化）；所有 `set_solid_fill(color=256)` 遵循 BYLAYER；完成后用 `ezdxf.readfile()` 逐条校验全部 15 项门禁。

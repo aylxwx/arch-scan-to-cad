@@ -258,10 +258,22 @@
   1. **公司标准优先图层线形与 `$LTSCALE=10*scale`**：固化 `DOTE`/`DASHED`/`DASH` 线型与 `$LTSCALE=1000.0`（1:100）、`$CELTSCALE=1.0`、`$PSLTSCALE=0`，完整落地图层至 `scripts/render_dxf.py` 与机器可读 `references/layer-standard.json`；全部 `HATCH` 强制 `color=256`（BYLAYER），彻底分离 `COLU`/`COLU_HATCH`、`COLU_TH`/`COLU_TH_HATCH`、`WALL`/`WALL_HATCH`；
   2. **梁板图统一结构模板引擎（真实俯视可见性投影）**：所有平面图（梁/板/柱）共享同一套布尔切段+单边外侧实体楼板探测引擎：逐条梁边线仅检测自身外侧（`-180mm`），无板遮挡的可见边（外边梁外侧边、洞口边梁临洞侧边、双侧无板悬空梁双边）输出实线层（`BEAM_CON`/`BEAM_SE_CON`），有实体楼板覆盖的板下边（边梁/洞口边梁室内侧边、一般内梁双边）输出虚线层（`BEAM`/`BEAM_SE`），精准达成“边梁外实内虚、内梁双虚”；空板残缺图安全默认实线；
   3. **下游程序/BIM 可解析的语义文字分离**：梁标注拆分为 `BEAM_CONC_TEXT`（集中/引线/复标）、`BEAM_INSITU_TEXT`（原位）、`BEAM_ADD_TEXT`（吊筋）；板标注拆分为 `SLAB_BOT_TEXT`（底筋）、`SLAB_TOP_TEXT`（负筋）、`SLAB_TOP_LEN`（负筋长度）、`SLAB_TAG`（精简板号）、`FLOOR_TEXT`（板厚/高差/洞名）；
-  4. **加粗梁内附加箍筋/吊筋 + 强化开洞/扶梯/悬挑板**：`BEAM_ADD` 全面改用 `const_width=30~35mm` 加粗 `LWPOLYLINE`，横向半宽严格收敛于 `0.5*b_mm - 35/40mm`（支持水平/竖向梁自动转置及 `x_axis/y_axis` 弱模型容错）；强化 `FLOOR_HOLE` 闭合外框 + 全房间 `X` 叉 / 楼梯对角 / 自动扶梯踏步与箭头 + `FLOOR_HOLE_HATCH` 角部三角 + 洞内 `FLOOR_HOLE_DIM` + 悬挑 `FLOOR_DIM`；
-  5. **通用结构节点大样引擎（`ir["details"]`）与前置范围/字号对齐**：新增 `render_details_sheet()`（直接填真实 mm 坐标，自动按 `sheet_scale/detail_scale` 放大并用 `DIMLFAC` 真值标注，支持 `DETL`/`DETL_AXIS`/`DETL_HATCH`/`REIN`/`DETL_DIM`/`DETL_TEXT` 与混合比例标题栏），`render_dxf.py` 新增 `--scope`、`--floors`、`--elements`（含新建 `column` 柱墙平法模式与 `detail` 大样模式）、`--text-size-mode adaptive|fixed`、`--text-height-mm`；
+  4. **加粗梁内附加箍筋/吊筋 + 强化开洞/扶梯/悬挑板**：`BEAM_ADD` 全面改用 `const_width=30~35mm` 加粗 `LWPOLYLINE`，横向半宽严格收敛于 `0.5*b_mm - 35/40mm`（支持水平/竖向梁自动转置及 `x_axis/y_axis` 弱模型容错）；强化 `FLOOR_HOLE` 闭合外框 + 全房间 `X` 叉 / 楼梯对角 / 自动扶梯踏步与箭头（纯净无多余角部三角填充）+ 洞内 `FLOOR_HOLE_DIM` + 悬挑 `FLOOR_DIM`；
+  5. **通用结构节点/柱配筋大样引擎（`ir["details"]`）、柱图完整尺寸标注与前置范围/字号对齐**：新增 `render_details_sheet()`（直接填真实 mm 坐标，自动按 `sheet_scale/detail_scale` 放大并用 `DIMLFAC` 真值标注，支持 `DETL`/`DETL_AXIS`/`DETL_HATCH`/`REIN`/`DETL_DIM`（含斜边 `aligned`）/`DETL_TEXT`（含多筋梳状引出标注 `targets`）、4 列紧凑柱大样网格及混合比例标题栏）；`draw_column_plan_annotations()` 强制在柱平法图输出全柱 `b1|b2`/`h1|h2` 及偏离轴网柱 `COLU_DIM` 定位尺寸，并规定凡原图存在柱配筋大样图必须 1:1 实录转绘至 `details[]`；`render_dxf.py` 新增 `--scope`、`--floors`、`--elements`（含 `column` 柱墙平法与 `detail` 大样）、`--text-size-mode adaptive|fixed`、`--text-height-mm`；
   6. **弱模型与跨 Agent 护栏体系**：新建单命令 15 项自动化 DXF 质量审计器 **`scripts/audit_dxf.py`**，为 `validate_ir.py` 与 `audit_dxf.py` 全部报错码内置精确中文 `fix_hint`，在 `SKILL.md` 与 `references/ir-schema-and-tools.md` 固化 4 步状态机对齐模板、最小可套用 JSON 片段与查错决策表。
-- **影响**：`simple05_FULL_EXACT_v9.dxf`（23 张图含 6 项原图实尺节点大样）、23 份独立分图、固定字号+柱图/大样回归、剪力墙+`YBZ1` 端柱大样回归及历史 `simple03` 17 图兼容回归全部通过 15 项硬审计（`failures=0`、`10,115/10,115` 吊筋/附加箍筋 0 探出梁宽、`10/10` 梁板模板 100% 一致），标志着 `arch-scan-to-cad` 转图体系正式达到生产级通用收官水准。
+- **影响**：`simple05_FULL_EXACT_v12.dxf`（全套 **27 张图**：桩位 + 承台基础 + 西/东区 `22G101-1` 柱平法图含全柱 `COLU_DIM` 尺寸与柱表 + 10 梁图 + 10 板图 + 6 项节点大样 + 西区 12 项与东区 7 项原图实尺柱配筋大样）、27 份独立分图、固定字号/剪力墙 `YBZ1` 端柱大样回归及历史 `simple03` 17 图兼容回归全部通过 15 项硬审计（`failures=0`、`10,115/10,115` 吊筋/附加箍筋 0 探出梁宽、`10/10` 梁板模板 100% 一致、`COLU_DIM=706`、`FLOOR_HOLE_HATCH=0`），标志着 `arch-scan-to-cad` 转图体系正式达到生产级通用收官水准。
+
+---
+
+## ADR-019：第一性原理全仓深度审查与 Phase A 全部 28 项 P0 缺陷清零
+- **日期**：2026-12-07
+- **状态**：已采用（Phase A 已完成全量回归并备份提交，后续推进 Phase B+C 架构收敛与高价值新功能）
+- **背景**：对全仓 11 个核心脚本（~10,700 行）与 3 套 Skill 执行第一性原理逐行审查，识别出五大结构性根因（缺 SSOT、物理/纸面空间耦合、静默丢筋/删柱/篡改、自证循环审计、缺自动化测试）及 28 项 P0 级严重缺陷。
+- **决策（Phase A 全量清零）**：
+  1. **CAD 渲染与多比例解耦（`render_dxf.py`、`audit_dxf.py`）**：彻底清除残留旧案例假表与硬编码轴号（`"24"`/`"B"`/`"F"`）；修复板显式 `top_x`/`top_y` 丢字、梁纯底筋丢字、外边负筋长度被 `900` 覆盖、混合楼层砖墙误填剪力墙、`UNKNOWN` 箍筋误转 `%%130`、圆柱直径 `diameter_mm` 统一与 `D=` 标注、斜梁斜墙连续法向与分块障碍框、4 角点旋转 `_text_aabb`、梁边 45mm 紧贴探距防跨缝与 `^LL`/`stair_flight` 分类、以及全套 `scale/100.0` 比例自适应；`audit_dxf.py` 门禁 1 增查线型周期数组、门禁 15 全面支持单图与多图总装全量校验（`simple05 v12` 总图实测 10,115 处 `BEAM_ADD` 0 探出）。
+  2. **预处理/校验/报告与 Skill 契约对齐（`preprocess.py`、`validate_ir.py`、`render_report.py`、Skills）**：`preprocess.py` 全量启用 `ImageOps.exif_transpose()` 并递归扫描 Form XObject（上限 5000）；`validate_ir.py` 补全全部必填键、重复轴号与 Unicode 扫描并消除报错后假绿 `*_OK`；`render_report.py` 容错标高/空值、独立单选组名、工作区相对截图回退与大小写无关鉴定分类；Skill 文档同步 15 项门禁与完整 `floors[]`/`grid`/基础/报告模板，CLI `--elements` 与 `floor.sheet_modes` 取交集防吐空图。
+  3. **P2 三维建模与安全止血（`model_core.py`、`build_ydb.py`、`validate_ydb.py`、`pkpm_agent_pack.py`、`yjk_api_driver.py`）**：严禁仅凭标高差误删正式框架梁柱（`simple01` 12 根 `KZ1` 与 19 根入口大厅框架梁全部保真）；过滤 `COL_W`/`COL_E` 纯柱图防 `H=0` 幽灵层；修复 `10.000m` 标高塌缩、扶梯开洞、`shear_wall` 材质、暗柱双计刚度与靠左墙洞 `Ecc=1`；修正 `tblStdFlrPara` Kind 24(Dead)/25(Live) 颠倒、官方 GBK `CAST(? AS TEXT)` 写入、全房间板洞配套 `tblSlabHole` 与原子写库；`validate_ydb.py` 改由原始 IR 独立重建柱/墙/梁轮廓破除自证循环；修复 `pkpm_agent_pack.py` 双花括号崩溃与 `yjk_api_driver.py` 三引号注入（改为 `base64+zlib` 无 `exec()`）。
+- **影响**：全仓合成对抗测试（含 `1:50/1:100/1:200`、混合墙、`UNKNOWN`、圆柱、三引号防注入）及 `simple01`/`simple04`/`simple05 v12` 全套实战回归 100% 绿灯，为 Phase B+C 架构收敛与新功能落地打牢零缺陷基座。
 
 ---
 

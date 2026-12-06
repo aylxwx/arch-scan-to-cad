@@ -7,7 +7,8 @@
 1. **老图纸转标准 CAD 与结构审计（P1 + P1.5）**：[`.agents/skills/arch-scan-to-cad/SKILL.md`](./.agents/skills/arch-scan-to-cad/SKILL.md)
    - `scripts/preprocess.py`：原生像素解码、蓝图 R 通道增强、手机实拍去阴影增强与切片
    - `scripts/validate_ir.py`：0mm 轴网闭合、材质保真、梁柱偏心齐平与三维建模预检硬校验（`--check-modeling`）
-   - `scripts/render_dxf.py`：符合 `22G101` + TSSD 标准的全闭合 CAD 生成引擎
+   - `scripts/render_dxf.py`：符合公司标准 + `22G101` + TSSD 标准的全闭合 CAD 与节点/柱大样生成引擎
+   - `scripts/audit_dxf.py`：一键 15 项自动化 DXF 质量硬审计门禁（含全图梁内吊筋零探出与多比例适配）
    - `scripts/render_report.py`：新旧规范对标与建结冲突交互式审计报告生成
 2. **转绘成果转三维结构模型（P2 · 一核四路四选一）**：[`.agents/skills/arch-scan-to-model/SKILL.md`](./.agents/skills/arch-scan-to-model/SKILL.md)
    - **强制交互式预检对齐**：`scripts/model_core.py <ir.json> --diagnose`（建模前自动排查嵌固端标高、历史混凝土近似折算、半层梯梁/短梯柱、无门窗表洞高及原图跨层错位，逐关口与用户确认，绝不盲建）

@@ -113,8 +113,8 @@ def _build_stdflr_para_rows_and_str(st: dict[str, Any]) -> tuple[list[tuple[int,
         21: 235,       # 钢构件钢材 Q235
         22: 15,        # 墙保护层
         23: main_rb,   # 板钢筋级别
-        24: 2,         # 默认楼面活载占位 (kN/m2)
-        25: 5,         # 默认楼面恒载占位 (kN/m2)
+        24: 5,         # 默认楼面恒载占位 (kN/m2) — 经 mini/01/02/03.ydb 实证 Kind 24 = Dead
+        25: 2,         # 默认楼面活载占位 (kN/m2) — 经 mini/01/02/03.ydb 实证 Kind 25 = Live
     }
     rows = [(k, para_map[k]) for k in range(26)]
     head_24 = [str(para_map[k]) for k in range(24)]
@@ -171,17 +171,20 @@ def write_normalized_model_to_ydb(
     template_path: str | None = None,
     skip_slabs: bool = False,
 ) -> dict[str, Any]:
-    """将归一化三维模型写入 SQLite .ydb 文件（GBK 编码），返回写入统计摘要。"""
-    prepare_template_ydb(out_ydb_path, template_path)
+    """将归一化三维模型写入 SQLite .ydb 文件（原子落盘 + 官方 GBK 编码），返回写入统计摘要。"""
+    import os
+    out_ydb_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_ydb_path = out_ydb_path.with_suffix(".ydb.tmp")
+    prepare_template_ydb(tmp_ydb_path, template_path)
 
     alloc = DualIdAllocator(start_id=1100, start_idnew=50)
-    conn = sqlite3.connect(str(out_ydb_path))
+    conn = sqlite3.connect(str(tmp_ydb_path))
     conn.text_factory = lambda b: b.decode("gbk", errors="ignore")
     cur = conn.cursor()
 
-    def gbk_bytes_or_val(v: Any) -> Any:
-        # SQLite 默认写 UTF-8，YJK 读取中文表名/轴号/工程名兼容 UTF-8/GBK，此处统一写入标准文本标量
-        return v
+    def gbk_text_bytes(v: Any) -> bytes:
+        # 经 01.ydb 字节实证：YJK 在 SQLite TEXT 列中存 GBK 原始字节；配合 CAST(? AS TEXT) 保持 TEXT 类型且零乱码
+        return str(v).encode("gbk", errors="replace")
 
     try:
         # 清空空白模板默认自带的 1 层空壳记录（保留 tblProjectPara 及 ENCURSNSTR）
@@ -271,8 +274,8 @@ def write_normalized_model_to_ydb(
             cur.execute(
                 """INSERT INTO tblStdFlr
                    (ID, No_, Height, Dead, Live, DPara, Para, Name, idNew, StateFlag)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (std_id, s_no, st["height_mm"], 5.0, 2.0, "0,1,0", para_str, st["story_name"], std_idnew, 0),
+                   VALUES (?,?,?,?,?,?,?,CAST(? AS TEXT),?,?)""",
+                (std_id, s_no, st["height_mm"], 5.0, 2.0, "0,1,0", para_str, gbk_text_bytes(st["story_name"]), std_idnew, 0),
             )
             counts["std_floors"] += 1
 
@@ -490,8 +493,20 @@ def write_normalized_model_to_ydb(
                         ),
                     )
                     counts["slabs"] += 1
+                    # 按官方 01.ydb / 03.ydb 规范：每个 RoomIsHole=1 全房间板洞配一条 companion tblSlabHole 记录
+                    if int(sl["room_is_hole"]) == 1:
+                        fsh_id, fsh_idnew = alloc.next_pair()
+                        cur.execute(
+                            """INSERT INTO tblSlabHole
+                               (ID, No_, StdFlrID, SectID, JtID, SlabID, EccX, EccY, Rotation,
+                                idNew, idNewBzc, idNode, idSlab, idDef, StateFlag)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (fsh_id, counts["slab_holes"] + 1, std_id, None, None, sl_id, 0, 0, 0.0,
+                             fsh_idnew, std_idnew, UINT32_NEG1, sl_idnew, UINT32_NEG1, 0),
+                        )
+                        counts["slab_holes"] += 1
 
-                for no_sh, sh in enumerate(st["slab_holes"], start=1):
+                for sh in st["slab_holes"]:
                     sh_id, sh_idnew = alloc.next_pair()
                     host_sl_id, host_sl_new = slab_db_ids[sh["slab_idx"]]
                     jid, jid_new = jt_ids[sh["jt_idx"]]
@@ -501,7 +516,7 @@ def write_normalized_model_to_ydb(
                            (ID, No_, StdFlrID, SectID, JtID, SlabID, EccX, EccY, Rotation,
                             idNew, idNewBzc, idNode, idSlab, idDef, StateFlag)
                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (sh_id, no_sh, std_id, did, jid, host_sl_id, int(sh["ecc_x_mm"]), int(sh["ecc_y_mm"]), 0.0,
+                        (sh_id, counts["slab_holes"] + 1, std_id, did, jid, host_sl_id, int(sh["ecc_x_mm"]), int(sh["ecc_y_mm"]), 0.0,
                          sh_idnew, std_idnew, jid_new, host_sl_new, did_new, 0),
                     )
                     counts["slab_holes"] += 1
@@ -515,13 +530,20 @@ def write_normalized_model_to_ydb(
 
         para_updates = _map_project_para_updates(model, max_id=alloc.max_id)
         for pid, pval in para_updates.items():
-            cur.execute("UPDATE tblProjectPara SET ParaVal=? WHERE ID=?", (gbk_bytes_or_val(pval), pid))
+            cur.execute("UPDATE tblProjectPara SET ParaVal=CAST(? AS TEXT) WHERE ID=?", (gbk_text_bytes(pval), pid))
             if cur.rowcount == 0:
-                cur.execute("INSERT INTO tblProjectPara (ID, ParaVal) VALUES (?,?)", (pid, gbk_bytes_or_val(pval)))
+                cur.execute("INSERT INTO tblProjectPara (ID, ParaVal) VALUES (?,CAST(? AS TEXT))", (pid, gbk_text_bytes(pval)))
 
         conn.commit()
-    finally:
+    except Exception:
+        conn.rollback()
         conn.close()
+        if tmp_ydb_path.exists():
+            tmp_ydb_path.unlink(missing_ok=True)
+        raise
+    else:
+        conn.close()
+        os.replace(str(tmp_ydb_path), str(out_ydb_path))
 
     return {
         "out_ydb": str(out_ydb_path),

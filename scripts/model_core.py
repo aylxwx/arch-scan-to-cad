@@ -166,17 +166,45 @@ def parse_rebar_grade_code(rebar_list: list[dict[str, Any]]) -> tuple[int, int, 
 
 
 def _infer_floor_elevation_m(fl: dict[str, Any]) -> tuple[float | None, str]:
-    """推断楼层结构顶标高（m）：优先读显式数值，其次从楼层标题正则提取。"""
+    """推断楼层结构顶标高（m）：优先读显式数值，其次从楼层标题正则提取（严防 10.000/20.000 子串误匹配为 0.000）。"""
     for k in ("struct_elev_m", "elevation_m", "base_elevation_m"):
         if fl.get(k) is not None:
             return float(fl[k]), f"explicit:{k}"
     name = str(fl.get("name", "")) + " " + str(fl.get("sheet_title", ""))
-    if "±0.000" in name or "0.000" in name:
-        return 0.0, "parsed_from_name:0.000"
     m = re.search(r"([+-]?\d+\.\d{2,3})\s*(?:m|标高)", name)
     if m:
         return float(m.group(1)), f"parsed_from_name:{m.group(1)}"
+    if re.search(r"(?:±|(?<![\d.])(?:[+-]?)0\.000(?![\d]))", name):
+        return 0.0, "parsed_from_name:0.000"
     return None, "missing"
+
+
+def _is_non_story_plan(fl: dict[str, Any]) -> bool:
+    """判定该平面图是否属于不应作为独立三维自然层建入的图纸（如基础图、纯柱归并图 COL_W/COL_E、大样图）。"""
+    ftype = str(fl.get("floor_type", "")).lower()
+    if ftype in {"foundation", "column_plan", "detail"}:
+        return True
+    smodes = [str(m).lower() for m in (fl.get("sheet_modes") or [])]
+    if smodes and set(smodes) <= {"column", "foundation", "detail"}:
+        return True
+    # 纯柱表/柱归并图（无梁、无墙、无板）不应作为独立 3D 自然层
+    if not fl.get("beams") and not fl.get("walls") and not fl.get("slabs"):
+        return True
+    return False
+
+
+def _is_midstory_stair_beam(bm: dict[str, Any]) -> bool:
+    """仅识别真正的半层梯梁/休息平台梁，绝不把大跨错层框架主梁（如 WKL/KL）误删！"""
+    kind = str(bm.get("kind", "")).lower()
+    if kind in ("stair_beam", "landing_beam", "midstory_stair_beam"):
+        return True
+    bid = str(bm.get("id", "")).strip().upper()
+    if re.match(r"^(TL|PTL|LTB|TB)([-0-9A-Z]|$)", bid):
+        return True
+    meta_txt = str(bm.get("note", "")) + str(bm.get("name", ""))
+    if any(k in meta_txt for k in ("梯梁", "休息平台", "楼梯平台")):
+        return True
+    return False
 
 
 def _extract_foundation_elev_clues(ir: dict[str, Any]) -> list[str]:
@@ -203,7 +231,7 @@ def _resolve_vertical_stories(
     modeling_cfg = dict(ir.get("modeling") or {})
     modeling_cfg.update(config or {})
 
-    upper_floors = [fl for fl in ir.get("floors", []) if fl.get("floor_type") != "foundation"]
+    upper_floors = [fl for fl in ir.get("floors", []) if not _is_non_story_plan(fl)]
     if not upper_floors:
         issues.append({
             "severity": "ERROR",
@@ -671,9 +699,12 @@ def build_normalized_model(
         cfg.update(config)
 
     diag = diagnose_ir_for_modeling(ir, cfg)
-    stories, _ = _resolve_vertical_stories(ir, cfg)
+    stories, vert_issues = _resolve_vertical_stories(ir, cfg)
     if not stories:
         raise ValueError("未能解析出有效的上部结构自然层，请先运行 --diagnose 检查 IR。")
+    fatal_vert = [vi for vi in vert_issues if vi.get("severity") == "ERROR"]
+    if fatal_vert:
+        raise ValueError("竖向自然层存在阻断性错误（严禁继续生成奇异模型）: " + "；".join(vi["message"] for vi in fatal_vert))
 
     meta = ir.get("project_meta") or {}
     mats = ir.get("materials") or {}
@@ -807,19 +838,23 @@ def build_normalized_model(
         raw_cols: list[dict[str, Any]] = []
         col_boxes: list[Polygon] = []
         for col in merged.get("columns", []):
-            ckind = str(col.get("kind", "rc_column"))
+            ckind = str(col.get("kind", "rc_column")).lower()
             if ckind == "masonry_tie_column" and not include_gz:
+                continue
+            # 剪力墙边缘暗柱/端柱已内嵌于剪力墙体，不得叠加为独立框架柱双计刚度
+            if ckind in ("edge_member", "ybz", "gbz"):
                 continue
             gx, gy = resolve_pt(col["grid_pos"], x_map, y_map)
             sec = col["section"]
-            b = float(sec["b_mm"])
-            h = float(sec.get("h_mm", b))
             if sec.get("shape") == "circle":
-                d = float(sec.get("d_mm", b))
+                d = float(sec.get("diameter_mm", sec.get("d_mm", sec.get("b_mm", 500.0))))
+                b = h = d
                 s_idx = get_col_sec(3, 6, d, 0.0, str(col.get("id", "")))
                 phys_cx, phys_cy = gx, gy
                 poly = Point(gx, gy).buffer(0.5 * d, resolution=24)
             else:
+                b = float(sec.get("b_mm", 500.0))
+                h = float(sec.get("h_mm", b))
                 wl = float(sec.get("west_mm", b * 0.5))
                 wr = float(sec.get("east_mm", b * 0.5))
                 hb = float(sec.get("south_mm", h * 0.5))
@@ -852,7 +887,7 @@ def build_normalized_model(
                 continue
             cent = bm["centralized"]
             e_off_m = float(cent.get("elevation_offset_m") or 0.0)
-            if abs(e_off_m) >= 0.45 and not include_midstory_beams:
+            if abs(e_off_m) >= 0.45 and _is_midstory_stair_beam(bm) and not include_midstory_beams:
                 # 记录被跳过的半层梯梁线段，以便在 Step E 同步清理仅承托该半层梁的悬空孤立短梯柱（如 TZ）
                 if bm.get("start_grid") and bm.get("end_grid"):
                     sp0 = resolve_pt(bm["start_grid"], x_map, y_map)
@@ -1086,7 +1121,13 @@ def build_normalized_model(
                 continue
             thick = float(wall.get("thickness_mm", 240.0))
             off = float(wall.get("offset_mm", 0.0))
-            w_mat = 6 if str(wall.get("kind", "")).startswith("rc") else default_wall_mat
+            w_kind = str(wall.get("kind", "")).lower()
+            if w_kind in ("shear_wall", "rc_wall", "retaining_wall") or w_kind.startswith("rc"):
+                w_mat = 6
+            elif w_kind in ("bearing_brick_wall", "masonry_wall", "brick_wall"):
+                w_mat = 1
+            else:
+                w_mat = default_wall_mat
             dx_w, dy_w = p1[0] - p0[0], p1[1] - p0[1]
             sx_w, sy_w = (0.0, 1.0) if abs(dx_w) >= abs(dy_w) else (1.0, 0.0)
             if abs(dx_w) > 1.0 and abs(dy_w) > 1.0:
@@ -1422,23 +1463,27 @@ def build_normalized_model(
                     ),
                 })
 
-            # 映射墙洞到所属子网格段
+            # 映射墙洞到所属子网格段（YJK 规范：Ecc=0 居中，Ecc=1 靠左，>1 为左距；严格防洞宽越界）
             for h_op in wreq["holes"]:
                 h_pt = Point(h_op["center_xy"])
                 best_g = min(sub_grids, key=lambda gg: gg["line"].distance(h_pt), default=None)
                 if best_g is not None and best_g["line"].distance(h_pt) <= snap_tol + 30.0:
-                    # 洞口在网格上的定位距离 Ecc：0 居中，>0 为洞左边线距网格起点 Jt1 的距离
+                    g_len = float(best_g["length_mm"])
+                    ow_eff = min(float(h_op["width_mm"]), max(200.0, g_len - 20.0))
                     dist_along = math.hypot(
                         h_op["center_xy"][0] - best_g["p1_xy"][0],
                         h_op["center_xy"][1] - best_g["p1_xy"][1],
                     )
-                    left_dist = int(round(max(0.0, dist_along - 0.5 * h_op["width_mm"])))
-                    wh_def = get_wall_hole_def(h_op["width_mm"], h_op["height_mm"])
+                    raw_left = max(0.0, min(g_len - ow_eff, dist_along - 0.5 * ow_eff))
+                    left_dist = int(round(raw_left))
+                    # 靠左须写 1（严禁写 0，因 YJK 中 Ecc=0 表示居中，会把靠左门窗洞瞬移到墙中点！）
+                    ecc_val = 1 if left_dist <= 10 else left_dist
+                    wh_def = get_wall_hole_def(ow_eff, h_op["height_mm"])
                     story_wall_holes.append({
                         "idx": len(story_wall_holes),
                         "grid_idx": best_g["idx"],
                         "sect_idx": wh_def,
-                        "ecc_mm": left_dist if left_dist > 10 else 0,
+                        "ecc_mm": ecc_val,
                         "hdiff_mm": h_op["hdiff_mm"],
                     })
 
@@ -1497,7 +1542,9 @@ def build_normalized_model(
             removed_tz_names: list[str] = []
             for sc in story_cols:
                 j_id = sc["jt_idx"]
-                if jt_wall_count[j_id] == 0 and len(jt_beam_targets[j_id]) == 0:
+                cid_u = str(sc.get("orig_id", "")).strip().upper()
+                is_stair_col = (sc.get("kind") == "stair_column") or cid_u.startswith("TZ") or ("梯柱" in cid_u)
+                if is_stair_col and jt_wall_count[j_id] == 0 and len(jt_beam_targets[j_id]) == 0:
                     j_pt = Point(joints[j_id]["x_mm"], joints[j_id]["y_mm"])
                     if any(sl_ln.distance(j_pt) <= snap_tol + 60.0 for sl_ln in skipped_midstory_lines):
                         removed_tz_names.append(f"{st['story_name']}:{sc['orig_id']}")
@@ -1557,12 +1604,15 @@ def build_normalized_model(
             if not valid_ring or len(ring_grid_indices) < 3:
                 continue
 
-            # 在 IR slabs[] 中查找覆盖此房间代表点的板定义
-            matched_sl = None
+            # 在 IR slabs[] 中高速数值匹配覆盖此房间代表点的板定义（按最小面积优先 + 开洞优先，彻底根治 98s O(N²) buffer 瓶颈！）
+            rx_p, ry_p = float(rep_pt.x), float(rep_pt.y)
+            cand_hits: list[tuple[int, float, dict[str, Any]]] = []
             for sl_cand in resolved_slabs:
-                if sl_cand["poly"].buffer(80.0).contains(rep_pt):
-                    matched_sl = sl_cand
-                    break
+                if (sl_cand["x0"] - 40.0 <= rx_p <= sl_cand["x1"] + 40.0) and (sl_cand["y0"] - 40.0 <= ry_p <= sl_cand["y1"] + 40.0):
+                    is_open_prio = 0 if sl_cand["kind"] in ("opening", "stair_flight", "escalator") else 1
+                    area_c = max(1.0, (sl_cand["x1"] - sl_cand["x0"]) * (sl_cand["y1"] - sl_cand["y0"]))
+                    cand_hits.append((is_open_prio, area_c, sl_cand))
+            matched_sl = min(cand_hits, key=lambda t: (t[1], t[0]))[2] if cand_hits else None
 
             cx_r, cy_r = float(rpoly.centroid.x), float(rpoly.centroid.y)
             if matched_sl is None:
@@ -1575,7 +1625,7 @@ def build_normalized_model(
             else:
                 sk = matched_sl["kind"]
                 raw_sl = matched_sl["raw"]
-                if sk in ("opening", "stair_flight"):
+                if sk in ("opening", "stair_flight", "escalator"):
                     room_is_hole = 1
                     thick_mm = 0
                     cc_mm = 0
@@ -1616,7 +1666,7 @@ def build_normalized_model(
             # 检查是否有严格落在本实心大板内部的局部小开洞（无梁围合板洞 -> tblSlabHole）
             if room_is_hole == 0:
                 for sl_cand in resolved_slabs:
-                    if sl_cand["kind"] == "opening" and rpoly.buffer(-50.0).contains(sl_cand["poly"].centroid):
+                    if sl_cand["kind"] in ("opening", "escalator", "stair_flight") and rpoly.buffer(-50.0).contains(sl_cand["poly"].centroid):
                         if sl_cand["poly"].area < 0.85 * rpoly.area:
                             bw = sl_cand["x1"] - sl_cand["x0"]
                             bh = sl_cand["y1"] - sl_cand["y0"]

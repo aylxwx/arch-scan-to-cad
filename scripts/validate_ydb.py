@@ -200,11 +200,11 @@ def roundtrip_verify_against_ir(
                 for r in cur.execute("SELECT ID, Jt1ID, Jt2ID FROM tblGrid WHERE StdFlrID=?", (std_id,)).fetchall()
             }
 
-            # 1. 重建 YDB 柱多边形并逐根核对偏心中心点（误差须 <= 1.0mm！）
+            # 1. 重建 YDB 柱多边形并独立对照原始 IR 逐根核对偏心中心点（破除自证循环，误差须 <= 1.5mm！）
             ydb_col_polys: list[Polygon] = []
-            ydb_col_centers: list[tuple[float, float, float, float]] = []
-            for sect_id, jt_id, ecc_x, ecc_y in cur.execute(
-                "SELECT SectID, JtID, EccX, EccY FROM tblColSeg WHERE StdFlrID=?", (std_id,)
+            ydb_col_centers: list[tuple[float, float, float, float, float]] = []
+            for sect_id, jt_id, ecc_x, ecc_y, rot_deg in cur.execute(
+                "SELECT SectID, JtID, EccX, EccY, Rotation FROM tblColSeg WHERE StdFlrID=?", (std_id,)
             ).fetchall():
                 jx, jy = joints[int(jt_id)]
                 cs = col_sects[int(sect_id)]
@@ -214,21 +214,47 @@ def roundtrip_verify_against_ir(
                 else:
                     poly = sbox(cx - 0.5 * cs["b"], cy - 0.5 * cs["h"], cx + 0.5 * cs["b"], cy + 0.5 * cs["h"])
                 ydb_col_polys.append(poly)
-                ydb_col_centers.append((cx, cy, cs["b"], cs["h"]))
+                ydb_col_centers.append((cx, cy, cs["b"], cs["h"], float(rot_deg or 0.0)))
+
+            # 独立从原始 IR 重建预期柱中心清单（绝不信任 st_norm["columns"] 掩盖误删柱！）
+            inc_gz = bool((config or {}).get("include_gz_columns", False))
+            raw_expected_cols: list[tuple[str, float, float]] = []
+            for rcol in raw_merged.get("columns", []):
+                rck = str(rcol.get("kind", "rc_column")).lower()
+                if rck == "masonry_tie_column" and not inc_gz:
+                    continue
+                if rck in ("edge_member", "ybz", "gbz"):
+                    continue
+                rcid_u = str(rcol.get("id", "")).strip().upper()
+                if not inc_mid and (rck == "stair_column" or rcid_u.startswith("TZ") or ("梯柱" in rcid_u)):
+                    continue
+                rgx, rgy = resolve_pt(rcol["grid_pos"], rx_map, ry_map)
+                rsec = rcol["section"]
+                if rsec.get("shape") == "circle":
+                    rcx, rcy = rgx, rgy
+                else:
+                    rb = float(rsec.get("b_mm", 500.0))
+                    rh = float(rsec.get("h_mm", rb))
+                    rwl = float(rsec.get("west_mm", rb * 0.5))
+                    rwr = float(rsec.get("east_mm", rb * 0.5))
+                    rhb = float(rsec.get("south_mm", rh * 0.5))
+                    rht = float(rsec.get("north_mm", rh * 0.5))
+                    rcx = rgx + 0.5 * (rwr - rwl)
+                    rcy = rgy + 0.5 * (rht - rhb)
+                raw_expected_cols.append((str(rcol.get("id", "")), rcx, rcy))
 
             col_max_err_mm = 0.0
-            if len(ydb_col_centers) != len(st_norm["columns"]):
+            if len(ydb_col_centers) != len(raw_expected_cols):
                 geom_errors.append(
-                    f"层 {f_no} 柱数量不匹配: YDB={len(ydb_col_centers)} vs IR={len(st_norm['columns'])}"
+                    f"层 {f_no} 柱数量不匹配: YDB={len(ydb_col_centers)} vs 原始IR={len(raw_expected_cols)}"
                 )
-            for c_ir in st_norm["columns"]:
-                icx, icy = c_ir["phys_poly"].centroid.x, c_ir["phys_poly"].centroid.y
-                dists = [math.hypot(icx - ycx, icy - ycy) for ycx, ycy, _, _ in ydb_col_centers]
+            for orig_cid, icx, icy in raw_expected_cols:
+                dists = [math.hypot(icx - ycx, icy - ycy) for ycx, ycy, _, _, _ in ydb_col_centers]
                 min_d = min(dists) if dists else 9999.0
                 col_max_err_mm = max(col_max_err_mm, min_d)
                 if min_d > 1.5:
                     geom_errors.append(
-                        f"层 {f_no} 柱 '{c_ir['orig_id']}' 反演中心偏差过大 ({min_d:.2f}mm > 1.5mm)，存在偏心错位！"
+                        f"层 {f_no} 柱 '{orig_cid}' 反演中心偏差过大 ({min_d:.2f}mm > 1.5mm)，存在偏心错位或漏柱！"
                     )
 
             # 2. 重建 YDB 实梁多边形（过滤 Mat=10 虚梁）并核对与 IR 梁并集覆盖率
@@ -248,13 +274,14 @@ def roundtrip_verify_against_ir(
                     ydb_beam_polys.append(bpoly)
 
             # 独立从原始 IR 平面直接重建全跨物理梁轮廓（绝不信任中间拆分结果，严防稀疏 spans 漏跨！）
+            from model_core import _is_midstory_stair_beam
             ir_beam_polys: list[Polygon] = []
             for rbm in raw_merged.get("beams", []):
                 if rbm.get("separate_subplan"):
                     continue
                 rcent = rbm["centralized"]
                 re_off = float(rcent.get("elevation_offset_m") or 0.0)
-                if abs(re_off) >= 0.45 and not inc_mid:
+                if abs(re_off) >= 0.45 and _is_midstory_stair_beam(rbm) and not inc_mid:
                     continue
                 rb_w = float(rcent["b_mm"])
                 if rbm.get("start_grid") and rbm.get("end_grid"):
@@ -303,7 +330,28 @@ def roundtrip_verify_against_ir(
                 if wpoly:
                     ydb_wall_polys.append(wpoly)
 
-            ir_wall_polys = [w["phys_poly"] for w in st_norm["walls"] if w["phys_poly"] is not None]
+            # 独立从原始 IR 重建物理墙轮廓（破除拿 st_norm["walls"] 自己验自己的自证循环！）
+            ir_wall_polys: list[Polygon] = []
+            for rwl in raw_merged.get("walls", []):
+                wp0 = resolve_pt(rwl["start_grid"], rx_map, ry_map)
+                wp1 = resolve_pt(rwl["end_grid"], rx_map, ry_map)
+                wth = float(rwl.get("thickness_mm", 240.0))
+                woff = float(rwl.get("offset_mm", 0.0))
+                w_dx, w_dy = wp1[0] - wp0[0], wp1[1] - wp0[1]
+                w_L = math.hypot(w_dx, w_dy)
+                if w_L < 20.0:
+                    continue
+                wsx, wsy = (0.0, 1.0) if abs(w_dx) >= abs(w_dy) else (1.0, 0.0)
+                if abs(w_dx) > 1.0 and abs(w_dy) > 1.0:
+                    wsx, wsy = -w_dy / w_L, w_dx / w_L
+                wpoly_ir = make_strip_polygon(
+                    (wp0[0] + wsx * woff, wp0[1] + wsy * woff),
+                    (wp1[0] + wsx * woff, wp1[1] + wsy * woff),
+                    wth,
+                    0.0,
+                )
+                if wpoly_ir:
+                    ir_wall_polys.append(wpoly_ir)
             wall_sym_diff_ratio = 0.0
             if ir_wall_polys or ydb_wall_polys:
                 u_ir_w = unary_union(ir_wall_polys) if ir_wall_polys else Polygon()
@@ -470,15 +518,28 @@ def main() -> None:
 
     missing_min_tables = db_report["required_tables"]["missing_minimum_tables"]
     fk_issues = db_report["foreign_key_checks"]
+    id_checks = db_report.get("id_checks") or {}
+    id_check_issues = [
+        f"{k}: {v}"
+        for k, v in id_checks.items()
+        if k in ("duplicate_id_tables", "duplicate_idnew_tables", "below_baseline_id", "non_scalar_id_tables") and v
+    ]
     geom_errs = roundtrip_res["geom_errors"] if roundtrip_res else []
 
-    passed = (len(missing_min_tables) == 0) and (len(fk_issues) == 0) and (len(idnew_issues) == 0) and (len(geom_errs) == 0)
+    passed = (
+        len(missing_min_tables) == 0
+        and len(fk_issues) == 0
+        and len(id_check_issues) == 0
+        and len(idnew_issues) == 0
+        and len(geom_errs) == 0
+    )
 
     final_report = {
         "passed": passed,
         "target_ydb": str(target_path),
         "gate1_minimum_tables_missing": missing_min_tables,
         "gate1_id_foreign_key_issues": fk_issues,
+        "gate1_id_uniqueness_issues": id_check_issues,
         "gate2_idnew_mirror_issues": idnew_issues,
         "gate3_geometry_roundtrip": roundtrip_res,
     }

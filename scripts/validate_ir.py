@@ -21,28 +21,40 @@ from pathlib import Path
 
 VALID_REBAR_GRADES = {"HPB235", "HRB335", "HPB300", "HRB400", "HRB400E", "HRB500", "CRB_OLD", "UNKNOWN"}
 DEPRECATED_REBAR_GRADES = {"HPB235", "HRB335", "CRB_OLD"}
-RAW_UNICODE_REBAR_RE = re.compile(r"[Φφ∮∅]")
+RAW_UNICODE_REBAR_RE = re.compile(r"[Φφ∮∅Øøϕ⌀]")
 
 ERROR_FIX_HINTS: dict[str, str] = {
     "META_NO_NAME": "在 project_meta.project_name 中填入工程名称字符串。",
     "META_BAD_TEXT_MODE": "将 project_meta.text_size_mode 改为 'adaptive' 或 'fixed'，fixed_text_height_mm 设为 1.0~6.0。",
     "MAT_NO_REBAR": "在 materials.rebar 中补充原图钢筋牌号（如 HPB235/HRB335/HRB400）；若确无总说明，改设 project_meta.input_mode='partial'。",
     "MAT_UNKNOWN_REBAR": "仅允许 HPB235/HRB335/HPB300/HRB400/HRB400E/HRB500/CRB_OLD/UNKNOWN。",
+    "FLOOR_MISSING_META": "每个楼层对象必须包含非空字符串 floor_id 与 name。",
     "GRID_TOO_SMALL": "在 floor.grid.x_axes 与 y_axes 中至少提供 2 条轴线。",
+    "GRID_DUPLICATE_LABEL": "floor.grid.x_axes / y_axes 中存在重复轴号，请去重或改用分数轴号如 '1/2'。",
+    "GRID_BAD_LABEL_REF": "north_x_labels/south_x_labels/west_y_labels/east_y_labels 中引用了未定义的轴号。",
     "GRID_NON_MONOTONIC": "检查 x_axes/y_axes 的 coord_mm，确保严格从小到大递增。",
     "GRID_CLOSURE_FAIL": "核对原图各跨分轴距之和与总尺寸，修正 coord_mm 或 closure_check 使差值为 0mm。",
     "COL_BAD_GRID": "将 column.grid_pos 的 x/y 轴号修正为 floor.grid 中已定义的轴号。",
+    "COL_BAD_SECTION": "检查柱截面必填字段：矩形柱需 b_mm/h_mm，圆柱需 diameter_mm (或 d_mm/b_mm)。",
     "WALL_BAD_GRID": "将 wall.start_grid/end_grid 的 x/y 轴号修正为 floor.grid 中已定义的轴号。",
-    "BEAM_BAD_GRID": "将 beam.axis_line 或 start_grid/end_grid 的轴号修正为 floor.grid 中已定义的轴号。",
+    "BEAM_BAD_GRID": "将 beam.axis_line (type 必须为 horizontal/vertical) 或 start_grid/end_grid 的轴号修正为已定义轴号。",
+    "BEAM_BAD_SECTION": "每根梁必须包含 centralized.b_mm (>0)；若含 stirrup，必须包含直径 d (>0)。",
     "BEAM_BAD_REBAR": "检查 beam.centralized.stirrup.grade，使用规范牌号（如 HPB235/HPB300/HRB400）。",
-    "REBAR_RAW_UNICODE": "严禁在配筋字符串中直接写 Unicode 符号 'Φ'！必须写明牌号格式如 'HPB235-8@150'、'HRB335-20'、'HRB400-25'。",
-    "SLAB_BAD_GRID": "将 slab.boundary_grids.x / y 修正为 floor.grid 中已定义的轴号。",
+    "REBAR_RAW_UNICODE": "严禁在配筋字符串中直接写 Unicode 符号 'Φ'/'Ø'！必须写明牌号格式如 'HPB235-8@150'、'HRB335-20'、'HRB400-25'。",
+    "SLAB_BAD_GRID": "将 slab.boundary_grids.x / y（各须恰好 2 个已定义轴号）及 cross_slab_bars 轴号修正为 floor.grid 中已定义的轴号。",
+    "SLAB_BAD_NEG_BAR": "板 negative_bars[] 每项须含合法 edge (left/right/top/bottom) 及 spec。",
     "SLAB_FLOATING_NEG_BAR": "该负筋支座落在无墙无梁空区：核对 edge（left/right/top/bottom）、pos_mm/pos_frac 或补绘漏掉的次梁。",
     "GZ_WALL_ENVELOPE_MISMATCH": "调整构造柱 section 的 west_mm/east_mm/south_mm/north_mm，使其与相交砖墙外皮 0mm 严格齐平。",
     "BEAM_OUTSIDE_COLUMN": "调整框架梁 axis_line.offset_mm（或检查框架柱偏心），使梁宽完全落在框架柱侧面以内。",
+    "FND_STRIP_BAD_GRID": "检查 strip_footings[].start_grid / end_grid 轴号与必填 width_mm。",
+    "FND_ISO_BAD_GRID": "检查 isolated_footings[].grid_pos 轴号与必填 id/bx_mm/by_mm。",
+    "FND_CAP_BAD_GRID": "检查 pile_caps[].grid_pos 轴号与必填 id/bx_mm/by_mm。",
+    "FND_PILE_BAD_GRID": "检查 piles[].grid_pos 轴号。",
+    "FND_RAFT_BAD_GRID": "检查 raft_zones[].boundary_grids 轴号与必填 thickness_mm。",
     "STORY_HEIGHT_MISMATCH": "检查 story_table.stories 中相邻层 struct_elev_m 之差是否等于 story_height_m（允许 ±5mm 舍入误差）。",
     "DETAIL_BAD_SCALE": "在 details[] 中设置合法比例数字 scale（1~100，如 20 表示 1:20）。",
     "DETAIL_EMPTY_GEOM": "每个大样必须至少包含 section_polygons / lines / rebar_lines 之一。",
+    "DETAIL_BAD_ITEM": "检查 details[] 内 lines/dims/rebar_callouts/rebar_dots/axis_bubbles/elevations/texts 的必填坐标与文本键。",
 }
 
 
@@ -147,12 +159,25 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
 
     # 3. Floor-level geometric & topological hard checks
     for fl in ir.get("floors", []):
-        fid = fl.get("floor_id", "UNKNOWN")
+        fid = fl.get("floor_id") or "UNKNOWN"
+        if not fl.get("floor_id") or not fl.get("name"):
+            add(errors, "FLOOR_MISSING_META", str(fid), "楼层缺少必填字段 floor_id 或 name")
+        _check_rebar_str(fl.get("default_bottom_rebar"), f"{fid}/default_bottom_rebar")
         grid = fl.get("grid", {})
         x_axes = grid.get("x_axes", [])
         y_axes = grid.get("y_axes", [])
-        x_map = {str(a["label"]): float(a["coord_mm"]) for a in x_axes}
-        y_map = {str(a["label"]): float(a["coord_mm"]) for a in y_axes}
+        x_lbls_raw = [str(a["label"]) for a in x_axes if "label" in a]
+        y_lbls_raw = [str(a["label"]) for a in y_axes if "label" in a]
+        if len(x_lbls_raw) != len(set(x_lbls_raw)):
+            add(errors, "GRID_DUPLICATE_LABEL", fid, f"X 向存在重复轴号: {x_lbls_raw}")
+        if len(y_lbls_raw) != len(set(y_lbls_raw)):
+            add(errors, "GRID_DUPLICATE_LABEL", fid, f"Y 向存在重复轴号: {y_lbls_raw}")
+        x_map = {str(a["label"]): float(a["coord_mm"]) for a in x_axes if "label" in a and "coord_mm" in a}
+        y_map = {str(a["label"]): float(a["coord_mm"]) for a in y_axes if "label" in a and "coord_mm" in a}
+        for key_lbl, cmap in (("north_x_labels", x_map), ("south_x_labels", x_map), ("west_y_labels", y_map), ("east_y_labels", y_map)):
+            for rl in (grid.get(key_lbl) or []):
+                if str(rl) not in cmap:
+                    add(errors, "GRID_BAD_LABEL_REF", fid, f"grid.{key_lbl} 引用不存在的轴号: {rl}")
 
         if len(x_axes) < 2 or len(y_axes) < 2:
             add(errors, "GRID_TOO_SMALL", fid, "X 向或 Y 向轴线少于 2 条，无法构成有效轴网")
@@ -187,9 +212,26 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
             if str(pos.get("x")) not in x_map or str(pos.get("y")) not in y_map:
                 add(errors, "COL_BAD_GRID", f"{fid}/{cid}", f"柱定位轴号不存在: ({pos.get('x')}, {pos.get('y')})")
             sec = col.get("section", {})
-            b, h = sec.get("b_mm", 0), sec.get("h_mm", 0)
-            if b < 180 or h < 180 or b > 2000 or h > 2000:
-                add(warnings, "COL_SECTION_ODD", f"{fid}/{cid}", f"柱截面尺寸非常规: {b}x{h}mm，请核实")
+            if sec.get("shape") == "circle":
+                diam = float(sec.get("diameter_mm", sec.get("d_mm", sec.get("b_mm", 0))))
+                if diam <= 0:
+                    add(errors, "COL_BAD_SECTION", f"{fid}/{cid}", "圆柱缺少有效直径 diameter_mm (或 d_mm/b_mm)")
+                elif diam < 180 or diam > 2500:
+                    add(warnings, "COL_SECTION_ODD", f"{fid}/{cid}", f"圆柱直径非常规: D={diam}mm，请核实")
+            elif not sec.get("polygon_rel"):
+                if sec.get("b_mm") is None or sec.get("h_mm") is None:
+                    add(errors, "COL_BAD_SECTION", f"{fid}/{cid}", "矩形柱缺少必填截面字段 b_mm 或 h_mm")
+                else:
+                    b, h = float(sec.get("b_mm", 0)), float(sec.get("h_mm", 0))
+                    if b < 180 or h < 180 or b > 2000 or h > 2000:
+                        add(warnings, "COL_SECTION_ODD", f"{fid}/{cid}", f"柱截面尺寸非常规: {b}x{h}mm，请核实")
+            _check_rebar_str(col.get("rebar_all"), f"{fid}/{cid}/rebar_all")
+            cst = col.get("stirrup")
+            if isinstance(cst, dict):
+                if cst.get("grade") and cst.get("grade") not in VALID_REBAR_GRADES:
+                    add(errors, "BEAM_BAD_REBAR", f"{fid}/{cid}/stirrup", f"柱箍筋牌号无效: {cst.get('grade')}")
+            elif isinstance(cst, str):
+                _check_rebar_str(cst, f"{fid}/{cid}/stirrup")
 
         # Check walls
         for wall in fl.get("walls", []):
@@ -218,15 +260,23 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
                 elif orient == "vertical":
                     if str(al.get("axis")) not in x_map or str(al.get("from")) not in y_map or str(al.get("to")) not in y_map:
                         add(errors, "BEAM_BAD_GRID", f"{fid}/{bid}", f"竖向梁轴线引用无效: {al}")
-            cent = bm.get("centralized", {})
-            b, h = cent.get("b_mm", 0), cent.get("h_mm", 0)
+                elif not bm.get("separate_subplan"):
+                    add(errors, "BEAM_BAD_GRID", f"{fid}/{bid}", f"梁 axis_line.type 非法或缺失: {orient}")
+            cent = bm.get("centralized")
+            if not isinstance(cent, dict) or cent.get("b_mm") is None:
+                add(errors, "BEAM_BAD_SECTION", f"{fid}/{bid}", "梁缺少 centralized 或 centralized.b_mm")
+                cent = cent if isinstance(cent, dict) else {}
+            b, h = float(cent.get("b_mm", 0) or 0), float(cent.get("h_mm", 0) or 0)
             if cent.get("missing_detail_ref"):
                 add(info, "BEAM_MISSING_DETAIL_TAGGED", f"{fid}/{bid}", f"已零编造显性标注缺页梁: {cent['missing_detail_ref']}")
             elif b < 120 or h < 200 or b > 1200 or h > 2500:
                 add(warnings, "BEAM_SECTION_ODD", f"{fid}/{bid}", f"梁截面 {b}x{h}mm 非常规，请核实")
             st = cent.get("stirrup") or {}
-            if st and st.get("grade") not in VALID_REBAR_GRADES:
-                add(errors, "BEAM_BAD_REBAR", f"{fid}/{bid}", f"梁箍筋牌号无效: {st.get('grade')}")
+            if st:
+                if st.get("grade") not in VALID_REBAR_GRADES:
+                    add(errors, "BEAM_BAD_REBAR", f"{fid}/{bid}", f"梁箍筋牌号无效: {st.get('grade')}")
+                if st.get("d") is None:
+                    add(errors, "BEAM_BAD_SECTION", f"{fid}/{bid}/stirrup", "梁箍筋对象缺少直径字段 d")
             for rkey in ("top_continuous", "bottom_continuous", "side_rebar"):
                 _check_rebar_str(cent.get(rkey), f"{fid}/{bid}/{rkey}")
             for sp in (bm.get("spans") or bm.get("in_situ_spans") or []):
@@ -290,18 +340,20 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
         except Exception:
             sup_union = None
 
+        neg_bad = 0
         for sl in fl.get("slabs", []):
             sid = sl.get("id", "?")
             bg = sl.get("boundary_grids", {})
             xs, ys = bg.get("x", []), bg.get("y", [])
             bad_ref = False
-            if len(xs) == 2 and (str(xs[0]) not in x_map or str(xs[1]) not in x_map):
-                add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"板 X 边界轴号不存在: {xs}")
+            if len(xs) != 2 or str(xs[0]) not in x_map or str(xs[1]) not in x_map:
+                add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"板 X 边界轴号缺失或不存在: {xs}")
                 bad_ref = True
-            if len(ys) == 2 and (str(ys[0]) not in y_map or str(ys[1]) not in y_map):
-                add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"板 Y 边界轴号不存在: {ys}")
+            if len(ys) != 2 or str(ys[0]) not in y_map or str(ys[1]) not in y_map:
+                add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"板 Y 边界轴号缺失或不存在: {ys}")
                 bad_ref = True
-            if sl.get("kind") == "cast_in_place":
+            sl_kind = str(sl.get("kind") or "cast_in_place")
+            if sl_kind == "cast_in_place":
                 th = sl.get("thickness_mm", 0)
                 if th < 60 or th > 400:
                     add(warnings, "SLAB_THICK_ODD", f"{fid}/{sid}", f"现浇板厚 {th}mm 非常规，请核实")
@@ -311,6 +363,9 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
                 _check_rebar_str(sl.get("top_x"), f"{fid}/{sid}/top_x")
                 _check_rebar_str(sl.get("top_y"), f"{fid}/{sid}/top_y")
                 for nb in sl.get("negative_bars", []):
+                    if nb.get("edge") not in ("left", "right", "top", "bottom") or not nb.get("spec"):
+                        add(errors, "SLAB_BAD_NEG_BAR", f"{fid}/{sid}/neg_bar", f"负筋缺少合法 edge 或 spec: {nb}")
+                        neg_bad += 1
                     _check_rebar_str(nb.get("spec"), f"{fid}/{sid}/neg_bar")
                 if sup_union is not None and (not bad_ref) and len(xs) == 2 and len(ys) == 2:
                     x0 = x_map[str(xs[0])] + float(bg.get("dx0_mm", 0))
@@ -321,6 +376,8 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
                     if y0 > y1: y0, y1 = y1, y0
                     for nb in sl.get("negative_bars", []):
                         e = nb.get("edge")
+                        if e not in ("left", "right", "top", "bottom"):
+                            continue
                         bm_off = float(nb.get("beam_offset_mm", 0.0))
                         if e in ("left", "right"):
                             py = (y0 + float(nb["pos_mm"])) if ("pos_mm" in nb) else (y0 + (y1 - y0) * float(nb.get("pos_frac", 0.5)))
@@ -329,8 +386,18 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
                             px = (x0 + float(nb["pos_mm"])) if ("pos_mm" in nb) else (x0 + (x1 - x0) * float(nb.get("pos_frac", 0.5)))
                             pt = Point(px, (y1 if e == "top" else y0) + bm_off)
                         if sup_union.distance(pt) > 80.0:
+                            neg_bad += 1
                             add(errors, "SLAB_FLOATING_NEG_BAR", f"{fid}/{sid}", f"板支座负筋 {nb.get('orig_tag','')} 落于无墙无梁空区 ({pt.x:.0f},{pt.y:.0f})")
-        if sup_union is not None and fl.get("slabs"):
+        for cb in fl.get("cross_slab_bars", []):
+            _check_rebar_str(cb.get("spec"), f"{fid}/cross_slab_bar")
+            ori_c = cb.get("orientation", "horizontal")
+            if ori_c == "horizontal":
+                if str(cb.get("from_x")) not in x_map or str(cb.get("to_x")) not in x_map or str(cb.get("y_axis")) not in y_map:
+                    add(errors, "SLAB_BAD_GRID", f"{fid}/cross_slab_bar", f"水平跨板筋轴号不存在: {cb}")
+            else:
+                if str(cb.get("from_y")) not in y_map or str(cb.get("to_y")) not in y_map or str(cb.get("x_axis")) not in x_map:
+                    add(errors, "SLAB_BAD_GRID", f"{fid}/cross_slab_bar", f"竖向跨板筋轴号不存在: {cb}")
+        if sup_union is not None and fl.get("slabs") and neg_bad == 0:
             add(info, "SLAB_SUPPORTS_OK", fid, f"已通过全层板支座负筋实体墙/梁几何校验")
 
         # Hard check: Every masonry tie-column (GZ/YGZ) MUST be flush with intersecting masonry walls (0mm step!)
@@ -378,7 +445,7 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
             if errs_gz:
                 gz_bad += 1
                 add(errors, "GZ_WALL_ENVELOPE_MISMATCH", f"{fid}/{col.get('id','GZ')}@{gp.get('x')}/{gp.get('y')}", f"构造柱包络与相交砖墙错台偏移: {', '.join(errs_gz)}")
-        if w_rects and gz_bad == 0:
+        if w_rects and gz_bad == 0 and any(c.get("kind") == "masonry_tie_column" for c in fl.get("columns", [])):
             add(info, "GZ_WALL_FLUSH_OK", fid, "全部构造柱与相交砖墙外皮 0mm 严格齐平")
 
         # Hard check: Every RC frame beam MUST stay strictly within (or flush with) its supporting RC columns'
@@ -395,7 +462,7 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
             cy = y_map[str(gp["y"])] + float(gp.get("dy_mm", 0.0))
             sec = col.get("section", {})
             if sec.get("shape") == "circle":
-                r = float(sec.get("d_mm", 500.0)) * 0.5
+                r = float(sec.get("diameter_mm", sec.get("d_mm", sec.get("b_mm", 500.0)))) * 0.5
                 wl_c = wr_c = hb_c = ht_c = r
             else:
                 b_c, h_c = float(sec.get("b_mm", 500)), float(sec.get("h_mm", 500))
@@ -445,20 +512,34 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
             add(info, "FRAME_BEAM_COL_CONTAINED_OK", fid, "全部框架梁均严格收敛于框架柱外皮以内（零出柱悬边）")
 
         # Check foundation elements when present
+        fnd_bad = 0
         for sf in fl.get("strip_footings", []):
             sfid = sf.get("id", sf.get("tag", "?"))
             for pt_name, pt in [("起点", sf.get("start_grid", {})), ("终点", sf.get("end_grid", {}))]:
                 if str(pt.get("x")) not in x_map or str(pt.get("y")) not in y_map:
                     add(errors, "FND_STRIP_BAD_GRID", f"{fid}/{sfid}", f"条基{pt_name}轴号不存在: ({pt.get('x')}, {pt.get('y')})")
-            w = float(sf.get("width_mm", 0))
-            if w < 600 or w > 6000:
-                add(warnings, "FND_STRIP_WIDTH_ODD", f"{fid}/{sfid}", f"条基宽度 {w}mm 非常规，请核实")
+                    fnd_bad += 1
+            if sf.get("width_mm") is None:
+                add(errors, "FND_STRIP_BAD_GRID", f"{fid}/{sfid}", "条基缺少必填字段 width_mm")
+                fnd_bad += 1
+            else:
+                w = float(sf.get("width_mm", 0))
+                if w < 600 or w > 6000:
+                    add(warnings, "FND_STRIP_WIDTH_ODD", f"{fid}/{sfid}", f"条基宽度 {w}mm 非常规，请核实")
+            for pln in (sf.get("pingfa_lines") or []):
+                _check_rebar_str(pln, f"{fid}/{sfid}/pingfa")
 
         for iso in fl.get("isolated_footings", []):
             iid = iso.get("id", "?")
             pos = iso.get("grid_pos", {})
             if str(pos.get("x")) not in x_map or str(pos.get("y")) not in y_map:
                 add(errors, "FND_ISO_BAD_GRID", f"{fid}/{iid}", f"独基定位轴号不存在: ({pos.get('x')}, {pos.get('y')})")
+                fnd_bad += 1
+            if not iso.get("id") or iso.get("bx_mm") is None or iso.get("by_mm") is None:
+                add(errors, "FND_ISO_BAD_GRID", f"{fid}/{iid}", "独基缺少必填字段 id / bx_mm / by_mm")
+                fnd_bad += 1
+            for pln in (iso.get("pingfa_lines") or []):
+                _check_rebar_str(pln, f"{fid}/{iid}/pingfa")
 
         pile_cnt = len(fl.get("piles", []))
         for cap in fl.get("pile_caps", []):
@@ -466,21 +547,29 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
             pos = cap.get("grid_pos", {})
             if str(pos.get("x")) not in x_map or str(pos.get("y")) not in y_map:
                 add(errors, "FND_CAP_BAD_GRID", f"{fid}/{cid_cap}", f"承台定位轴号不存在: ({pos.get('x')}, {pos.get('y')})")
+                fnd_bad += 1
+            if not cap.get("id") or (not cap.get("polygon_rel") and (cap.get("bx_mm") is None or cap.get("by_mm") is None)):
+                add(errors, "FND_CAP_BAD_GRID", f"{fid}/{cid_cap}", "承台缺少必填字段 id 或 bx_mm/by_mm")
+                fnd_bad += 1
             pile_cnt += len(cap.get("piles_rel", []))
         for pl in fl.get("piles", []):
             pos = pl.get("grid_pos", {})
             if str(pos.get("x")) not in x_map or str(pos.get("y")) not in y_map:
                 add(errors, "FND_PILE_BAD_GRID", f"{fid}/PILE", f"桩位轴号不存在: ({pos.get('x')}, {pos.get('y')})")
+                fnd_bad += 1
 
         for rz in fl.get("raft_zones", []):
             rid = rz.get("id", "?")
             bg = rz.get("boundary_grids", {})
             xs, ys = bg.get("x", []), bg.get("y", [])
-            if len(xs) == 2 and (str(xs[0]) not in x_map or str(xs[1]) not in x_map):
-                add(errors, "FND_RAFT_BAD_GRID", f"{fid}/{rid}", f"筏板区 X 边界轴号不存在: {xs}")
-            if len(ys) == 2 and (str(ys[0]) not in y_map or str(ys[1]) not in y_map):
-                add(errors, "FND_RAFT_BAD_GRID", f"{fid}/{rid}", f"筏板区 Y 边界轴号不存在: {ys}")
-        if fl.get("floor_type") == "foundation":
+            if len(xs) != 2 or str(xs[0]) not in x_map or str(xs[1]) not in x_map:
+                add(errors, "FND_RAFT_BAD_GRID", f"{fid}/{rid}", f"筏板区 X 边界轴号缺失或不存在: {xs}")
+                fnd_bad += 1
+            if len(ys) != 2 or str(ys[0]) not in y_map or str(ys[1]) not in y_map:
+                add(errors, "FND_RAFT_BAD_GRID", f"{fid}/{rid}", f"筏板区 Y 边界轴号缺失或不存在: {ys}")
+                fnd_bad += 1
+            _check_rebar_str(rz.get("rebar_note"), f"{fid}/{rid}/rebar_note")
+        if fl.get("floor_type") == "foundation" and fnd_bad == 0:
             cap_cnt = len(fl.get("pile_caps", []))
             pile_str = f" · 桩承台 {cap_cnt} 个 · 桩基 {pile_cnt} 根" if (cap_cnt or pile_cnt) else ""
             add(info, "FOUNDATION_OK", fid, f"基础平面校验通过（条基 {len(fl.get('strip_footings',[]))} 段 · 独基 {len(fl.get('isolated_footings',[]))} 个 · 筏板区 {len(fl.get('raft_zones',[]))} 块{pile_str}）")
@@ -537,10 +626,28 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
             if not (det.get("section_polygons") or det.get("lines") or det.get("rebar_lines")):
                 add(errors, "DETAIL_EMPTY_GEOM", f"details/{did}", "大样缺少几何图元（section_polygons / lines / rebar_lines 均为空）")
                 det_bad += 1
+            err_before = len(errors)
+            _check_rebar_str(det.get("title"), f"details/{did}/title")
+            _check_rebar_str(det.get("subtitle"), f"details/{did}/subtitle")
+            for ln in det.get("lines", []) + det.get("break_lines", []):
+                if "p0" not in ln or "p1" not in ln:
+                    add(errors, "DETAIL_BAD_ITEM", f"details/{did}/lines", f"大样线段缺少 p0/p1: {ln}")
+            for dm in det.get("dims", []):
+                if "p1" not in dm or "p2" not in dm:
+                    add(errors, "DETAIL_BAD_ITEM", f"details/{did}/dims", f"大样尺寸缺少 p1/p2: {dm}")
+            for rd in det.get("rebar_dots", []):
+                if "x" not in rd or "y" not in rd:
+                    add(errors, "DETAIL_BAD_ITEM", f"details/{did}/rebar_dots", f"大样纵筋点缺少 x/y: {rd}")
             for rc in det.get("rebar_callouts", []):
+                if "elbow" not in rc or ("target" not in rc and not rc.get("targets")) or "text" not in rc:
+                    add(errors, "DETAIL_BAD_ITEM", f"details/{did}/callout", f"大样钢筋引出标注缺少 elbow/target(s)/text: {rc}")
                 _check_rebar_str(rc.get("text"), f"details/{did}/callout")
             for tx in det.get("texts", []):
+                if "pt" not in tx or "text" not in tx:
+                    add(errors, "DETAIL_BAD_ITEM", f"details/{did}/text", f"大样文字缺少 pt/text: {tx}")
                 _check_rebar_str(tx.get("text"), f"details/{did}/text")
+            if len(errors) > err_before:
+                det_bad += 1
         if det_bad == 0:
             add(info, "DETAILS_OK", "details", f"结构节点大样校验通过（共 {len(details_list)} 个详图）")
 
