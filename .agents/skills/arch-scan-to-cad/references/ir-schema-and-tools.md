@@ -1,57 +1,47 @@
-# 结构语义 IR 契约、仓库脚本调用与脱离仓库降级指南
+# 结构语义 IR 契约、最小可套用模板、查错表与离线降级指南
 
-本文档用于**阶段 4（构建 IR、运行确定性工具链，或在脱离本仓库的其他 Agent 环境中独立出图）**。
+本文档专为**跨 Agent 与不同能力大模型**编写：提供可直接复制套用的最小合法 JSON 片段、完整 CLI 选项、`错误码 → 精确修复` 决策表，以及脱离仓库时的独立出图降级指引。
 
 ---
 
-## 1. 结构语义 IR 最小契约与完整扩展字段
-
-IR（Intermediate Representation，JSON 文件）是连接“大模型识图”与“确定性 CAD/报告生成”的单一事实源。
-
-### 1.1 顶层结构（支持残缺/仅结构图优雅降级）
+## 1. IR 顶层结构与对齐参数字段
 
 ```json
 {
   "project_meta": {
-    "project_name": "工程名称（必填，可为残缺图临时命名）",
+    "project_name": "工程名称（必填）",
     "input_mode": "full | struct_only | partial | arch_only",
     "has_arch_drawings": true,
-    "design_institute": "原设计单位（缺则留空）",
-    "design_date": "YYYY-MM（缺则留空）",
-    "design_code_era": "如 1989规范 / 74规范 / 未见总说明",
-    "project_code": "工程号（可选）",
-    "stories_above_ground": 3,
-    "building_area_m2": 1200,
-    "building_height_m": 11.4,
-    "structural_system_cn": "钢筋混凝土框架结构 / 砌体结构 / 剪力墙结构等",
+    "design_institute": "原设计单位",
+    "design_date": "YYYY-MM",
+    "design_code_era": "如 2001/02规范 | 1989规范 | 未见总说明",
+    "structural_system_cn": "钢筋混凝土框架结构 | 剪力墙结构 | 砌体结构",
     "proposed_retrofit_class": "A | B | C",
-    "seismic": {
-      "intensity": 7,
-      "pga_g": 0.10,
-      "seismic_group": "一",
-      "importance_class_cn": "标准设防类（丙类）",
-      "seismic_measures_intensity": 7,
-      "site_class": "II",
-      "frame_seismic_grade": "三"
-    },
-    "rebar_disclaimer_lines": [
-      "【原设计材料保真声明（严禁篡改）】",
-      "..."
-    ]
+    "text_size_mode": "adaptive | fixed",
+    "fixed_text_height_mm": 2.5,
+    "rebar_disclaimer_lines": ["【原设计材料保真声明（严禁篡改）】", "..."]
   },
   "materials": {
     "missing_general_notes": false,
-    "concrete": [
-      {"scope": "梁板柱", "original_grade": "C25", "equiv_current": "C25", "notes": ""}
-    ],
+    "concrete": [{"scope": "梁板柱", "original_grade": "C30", "equiv_current": "C30"}],
     "rebar": [
-      {"symbol_in_orig": "Φ", "tssd_code": "%%130", "original_grade": "HPB235", "fy_mpa": 210, "deprecated": true}
-    ],
-    "masonry": [
-      {"scope": "承重墙", "brick": "MU10", "mortar": "M7.5", "thickness_mm": 240}
+      {"symbol_in_orig": "Φ", "tssd_code": "%%130", "original_grade": "HPB235", "fy_mpa": 210, "deprecated": true},
+      {"symbol_in_orig": "ΦⅢ", "tssd_code": "%%132", "original_grade": "HRB400", "fy_mpa": 360, "deprecated": false}
     ]
   },
+  "story_table": {
+    "title": "主楼层高及混凝土强度等级表",
+    "show_wall_col": true,
+    "show_drop_col": true,
+    "divider_after_story": "-1",
+    "stories": [
+      {"story": "-1", "arch_elev_m": -4.5, "struct_elev_m": -4.6, "story_height_m": 4.55, "wall_concrete": "C40", "column_concrete": "C40", "beam_slab_concrete": "C40", "drop_note": "降板备注"}
+    ],
+    "brackets": [{"from_story": "-1", "to_story": "1", "label": "地下室及首层"}],
+    "footnotes": ["注1：表中标高H(m)为结构梁板顶标高..."]
+  },
   "floors": [],
+  "details": [],
   "code_comparisons": [],
   "arch_struct_diffs": [],
   "review_items": [],
@@ -59,60 +49,113 @@ IR（Intermediate Representation，JSON 文件）是连接“大模型识图”�
 }
 ```
 
-### 1.2 模式化最小必填规则（避免残缺图被卡死）
-- **模式 A（`input_mode: "full"`）**：完整填写 `project_meta`、`materials`、`floors`、`code_comparisons`、`arch_struct_diffs`。
-- **模式 B（`input_mode: "struct_only"`, `has_arch_drawings: false`）**：无需建筑图；`arch_struct_diffs` 仅放**结构图内自相矛盾**（报告自动切换为“图内矛盾审计”标题与裁决项）。
-- **模式 C（`input_mode: "partial"`, `materials.missing_general_notes: true`）**：
-  - 必填仅需：`project_meta.project_name` + 至少 1 个有效 `floor`（含 `grid` 与已识构件）；
-  - `seismic`、`building_area_m2`、`materials.rebar` 等缺失时允许留空或省略，`validate_ir.py` 自动降级为 `WARNING` 而非阻断 `ERROR`；
-  - 未知钢筋牌号可记为 `"UNKNOWN"` 并写入 `review_items`；
-  - 单页梁图或板图可在楼层对象设 `"sheet_modes": ["beam"]` 或 `["slab"]`，避免生成空白配对图。
-
-### 1.3 楼层对象（`floors[]`）高频字段速查
-
-| 字段 | 关键说明 |
-| :--- | :--- |
-| `floor_id` / `name` / `floor_type` | `floor_type`: `"standard"`（默认）或 `"foundation"`；可选 `sheet_modes: ["beam"]` / `["slab"]` / `["foundation"]` |
-| `default_thickness_mm` / `default_bottom_rebar` | 本层未注明板厚（同厚现浇板自动省略 `h=xxx`）；可选 `default_bottom_rebar`（配置后匹配该默认值的底筋仅绘筋线、省略重复文字并在说明注“未注明板底筋均为 XXX”，留空则全量直标） |
-| `grid` | `x_axes: [{label, coord_mm}]`、`y_axes: [...]`、`closure_check: {x_total_mm, y_total_mm}`（须严格递增且 0mm 闭合） |
-| `columns[]` | `id`, `kind` (`rc_column` / `masonry_tie_column`), `grid_pos: {x, y, dx_mm, dy_mm}`, `section: {b_mm, h_mm, west_mm, east_mm, south_mm, north_mm}`（圆柱用 `shape: "circle", d_mm`）, `show_ecc_dim`, `show_label` |
-| `walls[]` | `id`, `start_grid`, `end_grid`, `thickness_mm`, `offset_mm`, `openings: [{kind: "door"\|"window", pos_frac/offset_mm, width_mm}]` |
-| `beams[]` | `id`, `kind` (`rc_frame_beam` / `rc_secondary_beam` / `cantilever_beam`), `axis_line: {type: "horizontal"\|"vertical", axis, from, to, offset_mm, extend_start_mm, extend_end_mm}`（斜梁用 `start_grid`/`end_grid`）, `centralized: {b_mm, h_mm, missing_detail_ref, stirrup, top_continuous, bottom_continuous, side_rebar, elevation_offset_m}`, `spans[]`（兼容别名 `in_situ_spans[]`）, `add_stirrups[]`（含 `count_each_side`, `spacing_mm`）, `hangers[]`, `compact_label`, `hide_label` |
-| `slabs[]` | `kind`: `cast_in_place` / `precast_ykb` / `opening` / `stair_flight`；`boundary_grids: {x:[a,b], y:[c,d], dx0_mm...}`；现浇板含 `thickness_mm`, `elevation_offset_m`, `hatch_wet`, `free_edges` (`["top","bottom","left","right"]`), `bottom_x`/`bottom_y`（兼容别名 `bottom_rebar: {x, y}`）, `negative_bars[]`（`edge`, `support_type: "exterior"\|"interior"`, `left_mm`, `right_mm`, `beam_offset_mm`, `pos_frac`/`pos_mm`, `spec`, `orig_tag`）, `cross_slab_bars[]` |
-| 基础元素（`floor_type="foundation"`） | `strip_footings[]`（`draw_step_lines: false`, `pingfa_lines`, `show_dim`, `dim_splits_mm`, `extend_start_mm/end_mm`）、`isolated_footings[]`（`footing_dx_mm/dy_mm`, `col_shape`, `step_bx_mm: 0`）、`pile_caps[]`（`bx_mm/by_mm` 或 `polygon_rel`, `piles_rel`）、`piles[]`、`raft_zones[]`（`rebar_note`）、`foundation_dims[]` |
-| 右侧附表与图注 | `slab_sheet_notes`、`beam_sheet_notes`、`foundation_sheet_notes`、`custom_tables` / `beam_custom_tables` / `slab_custom_tables` |
+> **钢筋字符串铁律（严防乱码）**：IR 中**严禁写裸 Unicode `Φ`**！必须写 `<数量><牌号>-<直径>` 或 `<牌号>-<直径>@<间距>`，例如：`HPB235-8@150`、`HRB400-12@150`、`4HRB400-20`、`16HRB400-25 6/6/4`（或 `6/6/4HRB400-25` 自动转写为 `16%%13225 6/6/4`）。
 
 ---
 
-## 2. 仓库内确定性脚本一键调用（跨平台）
+## 2. 高频构件最小可套用 JSON 模板（照抄零出错）
 
+### 2.1 柱、剪力墙、边缘构件与连梁
+```json
+"columns": [
+  {"id": "KZ1", "kind": "rc_column", "grid_pos": {"x": "1", "y": "A"}, "section": {"b_mm": 500, "h_mm": 500, "west_mm": 250, "east_mm": 250, "south_mm": 250, "north_mm": 250}, "rebar_all": "12HRB400-20", "stirrup": {"grade": "HPB235", "d": 10, "dense": 100, "normal": 200, "limbs": 4}, "show_label": true},
+  {"id": "YBZ1", "kind": "edge_member", "grid_pos": {"x": "1", "y": "B"}, "section": {"b_mm": 400, "h_mm": 400}, "rebar_all": "8HRB400-16", "stirrup": {"grade": "HPB235", "d": 10, "normal": 100, "limbs": 2}}
+],
+"walls": [
+  {"id": "Q1", "kind": "shear_wall", "start_grid": {"x": "1", "y": "A"}, "end_grid": {"x": "1", "y": "C"}, "thickness_mm": 250, "openings": [{"offset_mm": 3600, "width_mm": 1200, "kind": "door"}]}
+]
+```
+
+### 2.2 框架梁、次梁、连梁、多排支座筋与加粗吊筋/附加箍筋
+```json
+"beams": [
+  {
+    "id": "KL1", "kind": "rc_frame_beam", "span_count_tag": "(2)",
+    "axis_line": {"type": "horizontal", "axis": "A", "from": "1", "to": "3", "offset_mm": 0},
+    "centralized": {"b_mm": 300, "h_mm": 600, "stirrup": {"grade": "HPB235", "d": 8, "dense": 100, "normal": 200, "limbs": 2}, "top_continuous": "2HRB400-20"},
+    "spans": [{"from_axis": "1", "to_axis": "2", "left_support_top": "10HRB400-25 6/4", "mid_bottom": "4HRB400-22"}],
+    "add_stirrups": [{"x_axis": "2", "sec_b_mm": 250, "count_each_side": 3, "spacing_mm": 50}],
+    "hangers": [{"x_mm": 4200, "y_mm": 0, "sec_b_mm": 250, "spec": "2HRB400-18"}]
+  },
+  {"id": "LL1", "kind": "coupling_beam", "axis_line": {"type": "horizontal", "axis": "B", "from": "1", "to": "2"}, "centralized": {"b_mm": 250, "h_mm": 500, "stirrup": {"grade": "HPB235", "d": 8, "normal": 100, "limbs": 2}, "top_continuous": "3HRB400-18", "bottom_continuous": "3HRB400-18"}}
+]
+```
+
+### 2.3 现浇板、全房间开洞、自动扶梯与悬挑板
+```json
+"slabs": [
+  {"id": "S1", "kind": "cast_in_place", "tag_name": "LB1", "thickness_mm": 120, "boundary_grids": {"x": ["1", "2"], "y": ["A", "B"]}, "bottom_x": "HRB400-8@150", "bottom_y": "HRB400-8@150", "negative_bars": [{"edge": "right", "support_type": "interior", "spec": "HRB400-10@150", "left_mm": 900, "right_mm": 900}]},
+  {"id": "S2", "kind": "opening", "opening_style": "full_room", "label": "全房间开洞", "show_dim": true, "boundary_grids": {"x": ["2", "3"], "y": ["B", "C"]}},
+  {"id": "S3", "kind": "escalator", "label": "自动扶梯", "run_dir": "x", "boundary_grids": {"x": ["2", "3"], "y": ["A", "B"]}},
+  {"id": "S4", "kind": "cast_in_place", "tag_name": "XB1", "is_cantilever": true, "free_edges": ["top"], "thickness_mm": 120, "boundary_grids": {"x": ["1", "2"], "y": ["B", "C"]}, "bottom_x": "HRB400-8@150", "bottom_y": "HRB400-8@150"}
+]
+```
+
+### 2.4 结构节点大样（`details[]`，直接填真实 mm 坐标，自动缩放换算）
+```json
+"details": [
+  {
+    "detail_id": "YBZ1",
+    "title": "YBZ1 约束边缘构件配筋大样",
+    "subtitle": "剪力墙端柱",
+    "scale": 15,
+    "section_polygons": [{"pts": [[0,0],[600,0],[600,250],[250,250],[250,600],[0,600]], "hatch": "AR-CONC", "layer": "DETL"}],
+    "break_lines": [],
+    "rebar_lines": [{"pts": [[25,25],[575,25],[575,225],[25,225]], "closed": true, "width_mm": 0.40}],
+    "rebar_dots": [{"x": 40, "y": 40, "r_mm": 9}, {"x": 560, "y": 40, "r_mm": 9}],
+    "dims": [{"p1": [0,0], "p2": [600,0], "offset_mm": -140, "orientation": "horizontal"}],
+    "elevations": [{"pt": [600, 250], "text": "-0.050", "dir": "right"}],
+    "rebar_callouts": [{"target": [560, 40], "elbow": [720, 120], "text": "12HRB400-16", "side": "right"}]
+  }
+]
+```
+
+---
+
+## 3. 仓库确定性工具链 CLI 与「报错码 → 精确修复」查错表
+
+### 3.1 四步确定性命令
 ```bash
-# 1. 硬校验 IR（残缺缺总说明时可追加 --partial，或在 IR 内写 input_mode="partial"）
+# 1. Layer-1 IR 硬校验（残缺图追加 --partial）
 python scripts/validate_ir.py outputs/<case>/ir.json --out outputs/<case>/validation.json
 
-# 2. 生成总装配 + 单张独立 (0,0) 原点 DXF 及离线预检图
+# 2. 生成 DXF（按用户对齐结果传 --scope / --floors / --elements / --text-size-mode）
 python scripts/render_dxf.py outputs/<case>/ir.json \
-  --out outputs/<case>/<case>_22G101_v1.dxf \
-  --split-sheets \
-  --preview-dir outputs/<case>/previews_v1
+  --out outputs/<case>/<case>_v1.dxf --split-sheets \
+  --scope all --elements foundation,column,beam,slab,detail \
+  --text-size-mode adaptive
+# 示例（局部楼层 + 固定字高 2.5mm）：
+# python scripts/render_dxf.py ir.json --out out.dxf --scope floors --floors F06_E,F06_W --elements beam,slab --text-size-mode fixed --text-height-mm 2.5
+# 示例（按标高范围筛选）：--scope floors --floors elev:5.5~12.5
 
-# 3. 生成单文件离线 HTML + Markdown 工程审计报告（自动适配完整/仅结构图/残缺模式）
+# 3. Layer-2 一键 11 项 DXF 质量硬审计（固定大字号模式可加 --allow-fixed-overlap）
+python scripts/audit_dxf.py outputs/<case>/<case>_v1.dxf --scale 100 --out outputs/<case>/audit.json
+
+# 4. 生成 P1.5 离线 HTML + Markdown 工程审计报告
 python scripts/render_report.py outputs/<case>/ir.json \
   --out-md outputs/<case>/<case>_report.md \
   --out-html outputs/<case>/<case>_report.html
 ```
 
+### 3.2 「报错码 → 精确修复」弱模型零猜错决策表
+
+| 报错码（来源） | 含义 | 精确修复动作 |
+| :--- | :--- | :--- |
+| `GRID_CLOSURE_FAIL` (`validate_ir`) | 分轴距之和 != 总尺寸 | 复核四向轴网条带，修正 `x_axes`/`y_axes` `coord_mm` 使差值为 `0mm` |
+| `REBAR_RAW_UNICODE` (`validate_ir`) | IR 混入裸 Unicode `Φ` | 全部替换为 `HPB235-d` / `HRB335-d` / `HRB400-d`（严禁写 `Φ`） |
+| `SLAB_FLOATING_NEG_BAR` (`validate_ir`) | 板负筋落于无墙无梁空区 | 检查 `edge` / `pos_mm` 或补绘遗漏次梁 |
+| `BEAM_OUTSIDE_COLUMN` (`validate_ir`) | 框架梁悬出柱外皮 | 调整梁 `axis_line.offset_mm` 使边梁外皮齐柱外皮 |
+| `STORY_HEIGHT_MISMATCH` (`validate_ir`) | 层高表标高差 != 层高 | 核对相邻层 `struct_elev_m` 差值与 `story_height_m`（容差 `<=5mm`） |
+| `BAD_LTSCALE` / `MISSING_LINETYPE` (`audit_dxf`) | 虚线比例错或缺少公司线型 | 设 `$LTSCALE = 10.0 * scale` 并加载 `layer-standard.json` 中 `DOTE/DASHED/DASH` |
+| `HATCH_ON_OUTLINE_LAYER` (`audit_dxf`) | 柱/墙轮廓层混入 HATCH | 将填充改放到 `COLU_HATCH` / `COLU_TH_HATCH` / `WALL_HATCH` 并设 `color=256` |
+| `BEAM_ADD_NOT_BOLD` (`audit_dxf`) | 附加箍筋/吊筋未加粗 | 改用 `const_width=30~35mm` `LWPOLYLINE` 且严格控制在 `±(0.5*b_mm - 35)` 内 |
+| `SLAB_TEXT_OVERLAP` (`audit_dxf`) | 楼板配筋文字重叠 | 启用 `PlacementManager` 避让或切换 `--text-size-mode adaptive` |
+| `DEPRECATED_MONOLITHIC_LAYER` (`audit_dxf`) | 使用了合并旧图层 | 迁移至 `layer-standard.json` 语义分离图层 |
+
 ---
 
-## 3. 脱离本仓库时的独立降级指南（跨 Agent 通用）
+## 4. 脱离本仓库时的独立降级指南（跨 Agent 通用）
 
-若本 Skill 被单独安装到其他项目或 Agent（Claude Code / Codex / Cursor / Gemini CLI 等），当前工作目录没有 `scripts/`：
-
-1. **纯识图与审计任务（模式 D 或前期审核）**：完全无需脚本，直接遵循 `SKILL.md` 四条红线与 `references/structural-reading-audit.md` 输出结构化 Markdown 审计报告与缺失项清单即可。
-2. **需要输出标准 DXF 图纸**：检查 Python 环境是否安装 `ezdxf` 与 `shapely`（`pip install ezdxf shapely`），然后生成一个独立的最小出图脚本，**必须固化以下 6 条底线**（详见 `references/cad-tssd-22g101.md`）：
-   - `doc = ezdxf.new("R2010", setup=True)`，设置 `$INSUNITS=4`、`$MEASUREMENT=1`、`$LTSCALE=100`、`$DIMSCALE=100`；
-   - 定义样式 `TSSD_HZ`（`font="tssdeng.shx"`, `bigfont="hztxt.shx"`, `width=0.7`）与标准图层（`DOTE`/`AXIS_TEXT`/`COLU`/`WALL`/`BEAM`/`SLAB_REIN_BOT`/`SLAB_REIN_TOP`/`PUB_DIM`/`PUB_TEXT`/`CHECK_REVIEW`）；
-   - 封装 `add_text()`：先执行 SHX 字符净化（禁 `①~⑩/→/≈/≤/≥`）与钢筋编码替换（`%%130/%%131/%%132`），计算精确左下角基点后以纯 `(halign=0, valign=0)` + 显式 `"width": 0.7` 写入；
-   - 用 `shapely` 将所有梁做 `unary_union` 并减去柱/墙，过滤接触重合段后拆成原生 `LINE` 输出（确保 T/+ 开口、零重线）；
-   - 板筋全部用 `const_width=50.0` 加粗 `LWPOLYLINE` + `150mm` 标准弯钩，外支座负筋严禁伸出建筑外缘；
-   - 生成完成后立刻用 `ezdxf.readfile()` 跑一遍程序化自检脚本，验证 `bad_shx == 0`、`bad_rebar == 0`、100% `width == 0.7` 与 `(halign=0, valign=0)`、`beam_non_line == 0`、`beam_in_beam == 0`。
+若本 Skill 被单独安装到无 `scripts/` 的项目或 Agent（Claude Code / Codex / Cursor / Gemini CLI）：
+1. **纯识图与审计任务**：直接遵循 `SKILL.md` 与 `references/structural-reading-audit.md` 输出结构化审计报告。
+2. **需要独立出 DXF**：加载同目录 [layer-standard.json](./layer-standard.json) 初始化 `$LTSCALE = 10 * scale`、公司线型与语义分离图层；封装 `add_text()`（纯 `(0,0)` 基线 + `width=0.7` + SHX 净化）；所有 `set_solid_fill(color=256)` 遵循 BYLAYER；完成后用 `ezdxf.readfile()` 逐条校验上述 11 项门禁。

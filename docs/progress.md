@@ -3,9 +3,13 @@
 > 切换设备后，新会话先读本文件和 `docs/decisions.md`，即可恢复上下文。
 
 ## 当前状态
-- **当前阶段**：**第五案例 `simple05`（2003 5.1 万㎡大型商业综合楼 · 12 结构层 22 张施工图）改造加固/建模导图级 `v6` 全板块精转与 `ADR-015` 钢筋/文字零碰撞避让引擎全面完成并通过全部门禁！** 全楼 10 张楼板图已按真实次梁拓扑逐板块拆解为 **`3,358` 个独立封闭板块**（`6,677` 根双向底筋 + `7,230` 根四边完整支座负筋，100% `HRB400` `%%132`），实测全 10 张板图 **`TXT_OV = 0`（零文字重叠）**、**`BAR_COL_OV = 0`（零钢筋共线重叠）**；全楼 22 图零重叠装配入 `outputs/simple05/simple05_FULL_EXACT_v6.dxf` 与 22 张独立分图，同步输出 C 类 P1.5 审计报告与独立板筋校对总表。
-- **最后更新**：2026-12-03
-- **当前目标**：待用户核验 `simple05` `v6` 交付物并确认后，可统一提交推送 `ADR-013 ~ ADR-015` 仓库改动至 GitHub 远程仓库。
+- **当前阶段**：**Phase 3.8（P1/P1.5 转图终局 `ADR-018` `v9`：公司标准图层线形优先 + 语义分层 + 梁板统一模板 + 加粗梁内吊筋 + 强化开洞/扶梯/悬挑 + 节点大样引擎 + 弱模型/跨 Agent 通用护栏与苏格拉底+5Why 自审收官）全量落地并通过全套回归校验！**（同步保持 Phase 4.1 P2 三维建模 `ADR-017` 全绿兼容）
+  - **核心工具链收官升级**：`scripts/render_dxf.py` 全面迁移至公司标准 `图层线形.dxf` 优先 + TSSD 语义图层、`$LTSCALE=10*scale`（`1000.0`）与 `DOTE/DASHED/DASH`、梁板统一实虚模板（边梁/洞口边梁实线，一般内梁虚线）、`COLU`/`COLU_HATCH` 与 `WALL`/`WALL_HATCH` 分离（全 BYLAYER `color=256`）、加粗梁内 `BEAM_ADD` 附加箍筋/吊筋（0 探出梁宽）、强化开洞/扶梯/悬挑板、用户可选自适应/固定字号（`--text-size-mode`/`--text-height-mm`）、前置范围/内容筛选（`--scope`/`--floors`/`--elements` 含新建 `column` 柱图与 `detail` 大样图）及通用实尺节点大样引擎 `render_details_sheet()`；
+  - **弱模型护栏与一键 15 项硬审计**：新增 **`scripts/audit_dxf.py`** 一键 15 项 DXF 自动化审计门禁（含 SHX 净化、`(0,0)` 基线、`width=0.7`、零错写多排筋、BYLAYER 填充、轮廓/填充分离、纯 `LINE` 梁虚实线型、零废弃合并层、加粗 `BEAM_ADD` 及可选 `--ir` 梁宽零探出校验、50mm 板筋、板筋零叠字、图框零重叠、闭合 `FLOOR_HOLE`、加粗大样 `REIN`）；升级 `scripts/validate_ir.py`（全部错误码内置中文 `fix_hint`、新增裸 Unicode `Φ` 拦截与 `details[]`/字号校验）与 `scripts/render_report.py`（新增第七章节点大样转绘清单）；
+  - **通用 Skill 终局加固**：升级 `.agents/skills/arch-scan-to-cad/SKILL.md`、`references/*` 并新增机器可读 `references/layer-standard.json`，固化 4 步前置交互对齐状态机、最小可套用 JSON 片段与「报错码→精确修复」决策表；
+  - **全量回归交付**：`outputs/simple05/simple05_FULL_EXACT_v10.dxf`（23 张图含 6 项 `simple05` 原图实尺大样，已按真实俯视投影落实边梁/洞口边梁「外侧/临洞侧实线、内侧板下虚线」）+ 23 份独立分图 + 固定字号/柱图/剪力墙 `YBZ1` 大样/历史 `simple03` 17 图回归全部通过 15 项硬审计。
+- **最后更新**：2026-12-06
+- **当前目标**：请用户在 AutoCAD 中终检 `outputs/simple05/simple05_FULL_EXACT_v10.dxf`（以及 `outputs/simple04/simple04_upper.ydb` P2 建模成果），确认后执行 `git add/commit/push` 跨设备同步。
 
 ---
 
@@ -85,15 +89,24 @@
   - 将 `simple05` 全楼 10 个上部楼层井字梁板格沿真实次梁拓扑拆解为 **`3,358` 个独立封闭板块**（`6,677` 根底筋 + `7,230` 根四边支座负筋，共享内边严格去重、外边/洞口边/降板错台边严格单侧内锚），同步捕获并清零西区 4 处大跨板与小板重叠边界；
   - 交付 **`outputs/simple05/simple05_FULL_EXACT_v6.dxf`** + 22 张独立分图 + 刷新报告与校对总表，全量通过 `validate_ir.py` **`0 Errors`**（49 项通过，7,230 根负筋零悬空）、**`23/23` DXF ALL PASS**（扫描 **`75,268` 处文字**，全 10 张板图 **`TXT_OV = 0`**、**`BAR_COL_OV = 0`**、**`NON132 = 0`**、右侧对照表距图签净空 `+5,155mm ~ +70,615mm`）及 6 组高倍率视觉复检，并永久固化入 `ADR-015` 与仓库 Skill。
 
+- [x] **Phase 3.8 `ADR-016` 结构层高及混凝土强度等级表（`story_table`）全图附带与 `simple05` `v8` 交付**：
+  - 固化楼板「完整绘图 vs 简化表示」双模式，升级 `render_dxf.py`、`validate_ir.py` 与 `render_report.py` 默认全图附带自下而上式结构层高表，交付 `simple05_FULL_EXACT_v8.dxf`。
+
+- [x] **Phase 4.1 `ADR-017` P2 老图转三维结构模型（「一核四路 · 四选一」架构 + 路线 1 `.ydb` 全闭环 + 强制交互对齐 Skill）**：
+  - 完成一手源码与二进制拆包深度可行性调研（`docs/research/p2-modeling-feasibility.md`）与架构决策归档（`ADR-017`），纳管 `.agents/skills/yjk-database/` 及 30KB 跨设备压缩基准模板 `mini.ydb.zlib`；
+  - 落地共用拓扑与诊断内核 `scripts/model_core.py`（并接入 `validate_ir.py --check-modeling`）：内置 `--diagnose` 建模前预检清单，严格执行上部结构过滤、历史混凝土近似映射与显式双通道告知（如 `200# → C20`）、跨内稀疏 `section_override` 变截面保真切分、中间支承柱共节点打断、无梁挑板自由边 `100×100` 虚梁封边、右手螺旋偏心不变式、闭合房间搜板及半层梯梁/孤立短梯柱 `TZ` 协同处理；
+  - 落地路线 1 离线建模器 `scripts/build_ydb.py` 与三道门禁反演校验器 `scripts/validate_ydb.py`，在 `simple01~05` 全仓 5 套真实案例（含砖混 727 墙洞、3.3m 大悬挑变截面框架、147m 双区 7,771 梁综合楼）实测全部 `passed: true`（`ID` 外键与 `idNew` 镜像断链均为 `0`，柱中心反演误差 `0.00mm`）；
+  - 落地跨机零硬编码环境探测器 `scripts/probe_env.py`（含 `--dump-pkpm-api` AST 签名提取）、YJK 9.0 双模驱动 `scripts/yjk_api_driver.py`（兼容路线 2 `direct_pipe` 与路线 4 `YJK Agent` `bridge`，含 `config.json` 自动补丁）、路线 3 打包器 `scripts/pkpm_agent_pack.py` 以及强制先对齐再建模的仓库级技能 `.agents/skills/arch-scan-to-model/SKILL.md`。
+
 ---
 
 ## 下一步待办（Next Up）
-- [x] **Git 跨设备提交与仓库公开**：完成文档案例名称脱敏、历史清理及 `ADR-010`/`ADR-011`、Skill/规范固化、全梁双向打断 `LINE` 引擎同步，并将仓库设为 GitHub 公开库
-- [x] **`simple04` 手机实拍老图全楼 7 图验收与 `ADR-012` Skill 固化**：完成 `free_edges`、`bad_shx=0`、手机实拍去影/单应性工作流沉淀
-- [x] **通用型中文 Skill 重构与残缺/单专业脚本兼容加固（`ADR-013`）**：完成四模式路由、渐进式中文模块重构与全场景回归验证
-- [x] **超大型 5 万㎡综合楼 `simple05` 22 图 `v6` 全板块精转与 `ADR-014`/`ADR-015` 固化**：完成零重叠合图、全楼次梁多排支座与梁三排筋 `22G101-1` 校正、全楼 3,358 独立板块四向配筋、钢筋/文字双重零碰撞避让（`TXT_OV=0, BAR_COL_OV=0`）与 Skill 更新
-- [ ] **Git 提交与跨设备推送**：待用户确认后将 `ADR-013 ~ ADR-015` 仓库改动推送至 GitHub 远程仓库
-- [ ] **Phase 4 下一阶段方向**：接入新复杂结构案例（如仅结构图/残缺图/剪力墙/框剪/复杂加层改造）或启动 P2 盈建科 YJK 导图衔接
+- [x] **Phase 4.1 共用建模内核 + 路线 1 `.ydb` 生成与反演门禁 + 四路线驱动骨架落地**
+- [ ] **Phase 4.1 真机导入验收**：用户在正版 YJK（及 PKPM 导入 YDB）中打开测试 `outputs/simple04/simple04_upper.ydb`，反馈三维视图与总信息读取情况
+- [ ] **Phase 4.2 路线 2 & 路线 4 真机联调**：在装有 YJK 9.0 + YJK Agent + CPython 3.12 的环境实测 `scripts/yjk_api_driver.py`（`bridge` 与 `direct_pipe` 双模）
+- [ ] **Phase 4.3 路线 3 真机探测与联调**：在装有 `PKPM 2027R1.0-64+` 的环境运行 `python scripts/probe_env.py --dump-pkpm-api` 提取完整 `PKPMMCP/Base.py` 签名并实测 PKPM Agent 一键建模
+- [ ] **Phase 4.4 二期进阶能力**：开发基于建筑房间功能 + 当代荷载规范 + 建筑做法与隔墙布置的楼面恒活载与梁间线荷载自动推导模块
+- [ ] **Git 提交与跨设备推送**：待用户确认后执行 `git add` / `git commit` / `git push` 同步至远程仓库
 
 ---
 
@@ -105,7 +118,7 @@
   - **`simple03`（1994 · 案例 C，全楼 9 层 17 图 `v3`，含 `22G101-3` 基础平法与双向打断梁线）**：`outputs/simple03/simple03_FULL_22G101_v3.dxf`、`simple03_FULL_report.html`
   - **`simple02`（1990 · 案例 B，全楼 13 层 24 图 `v4`，含 221 桩、附房、梁柱外皮齐平偏心与双向打断梁线）**：`outputs/simple02/simple02_FULL_22G101_v4.dxf`、`simple02_FULL_report.html`
   - **`simple04`（1991 · 案例 D 手机实拍，全楼 4 层 7 图 `v1`，含倒 T 条基、3.3m 大悬挑、室外梯、自由边板边线与 `bad_shx=0`）**：`outputs/simple04/simple04_FULL_22G101_v1.dxf`、`outputs/simple04/sheets/simple04_FULL_22G101_v1_*.dxf`、`simple04_FULL_report.html` & `.md`
-  - **`simple05`（2003 · 案例 E 5.1 万㎡商业综合楼，全楼 12 层 22 图 `v6`，3,358 独立板块完整四向 `HRB400` 配筋 + 钢筋/文字零碰撞避让 + 梁三排筋 `22G101-1` + 原图编号配筋对照表）**：`outputs/simple05/simple05_FULL_EXACT_v6.dxf`、`outputs/simple05/simple05_FULL_report.html` & `.md`、`outputs/simple05/simple05_slab_rebar_table.md`
+  - **`simple05`（2003 · 案例 E 5.1 万㎡商业综合楼，全楼 12 层 22 图 `v8`，3,358 独立板块完整四向 `HRB400` 配筋 + 钢筋/文字零碰撞避让 + 全 22 图紧凑版结构层高表 + 梁三排筋 `22G101-1` + 原图编号配筋对照表）**：`outputs/simple05/simple05_FULL_EXACT_v8.dxf`、`outputs/simple05/simple05_FULL_report.html` & `.md`、`outputs/simple05/simple05_slab_rebar_table.md`
 
 ---
 
@@ -128,3 +141,5 @@
 | 2026-12-02 | 完成 **`ADR-013` 通用型中文 Skill 重构与配套脚本防阻断加固**：`SKILL.md` 精简至 89 行中文 + 4 份主题化中文 `references/`，建立四模式智能分流（完整/仅结构/残缺单页/纯审计）与跨 Agent 降级指引，并根除脚本样例硬编码与缺字段崩溃，多场景回归与卫生审计全绿通过 |
 | 2026-12-03 | 完成 **`simple05`（5.1 万㎡商业综合楼 12 层 22 图 `v4~v5`）全量 1:1 精转与 `ADR-014` 固化**：实现单张总 DXF 零重叠排图（`overlaps=0`）、全楼梁/板 `HRB400` 及连续次梁多排/梁三排筋 `22G101-1` 实录、楼板去编号直标实配+自动生成原图编号配筋对照表，并将“零漏项、零编造、遇不清必向用户确认”铁律写入 Skill |
 | 2026-12-03 | 完成 **`ADR-015` 改造加固/建模导图级 `v6` 升级**：全楼 10 层楼板拆解为 **`3,358` 个独立封闭板块**（`6,677` 根双向底筋 + `7,230` 根四向负筋，共享边严去重），升级 `render_dxf.py` 空间哈希 2D 避让与钢筋错轨避让，实测 `23/23` DXF（`75,268` 处文字）全绿通过且 **`TXT_OV=0`、`BAR_COL_OV=0`**，经验固化入 Skill |
+| 2026-12-04 | 固化楼板「完整绘图 vs 简化表示」用户双模式选项，并落地 **`ADR-016` 紧凑版设计院自下而上式「结构层高及混凝土强度等级表」（默认全图附带）**（`render_dxf.py` + `validate_ir.py` 标高-层高数学闭合门禁 + `render_report.py` 同步输出），交付 **`simple05` `v8`**（全 22/22 图附带紧凑层高表且 `23/23` DXF 全绿，同步捕出西区柱大样 `4570 vs 4550` 20mm 笔误 `S05-DIFF-04`） |
+| 2026-12-04 | 完成 **Phase 4.1（P2 三维结构建模 `ADR-017`）**：沉淀深度可行性调研报告、纳管 `yjk-database` 技能与 30KB 基准模板，交付共用内核 `model_core.py`、路线 1 `build_ydb.py` + `validate_ydb.py`、环境探测器 `probe_env.py`、路线 2/4 `yjk_api_driver.py`、路线 3 `pkpm_agent_pack.py` 与强制交互对齐技能 `arch-scan-to-model`，全仓 5 套真实案例 `.ydb` 反演校验 100% 零误差通过 |

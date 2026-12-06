@@ -218,6 +218,32 @@ def render_markdown(ir: dict) -> str:
     if mat_row_count == 0:
         lines.append("| 待补 | 原设计总说明缺失 | `[缺总说明·待补]` | 请补充原总说明或通过现场检测推定材料强度 |")
 
+    story_tbl = ir.get("story_table")
+    if story_tbl and story_tbl.get("stories"):
+        st_rows = list(story_tbl["stories"])
+        if all(s.get("struct_elev_m") is not None for s in st_rows):
+            st_rows = sorted(st_rows, key=lambda s: float(s["struct_elev_m"]), reverse=True)
+        else:
+            st_rows = list(reversed(st_rows))
+        lines += [
+            "",
+            f"### {story_tbl.get('title', '结构层高及混凝土强度等级表')}",
+            "| 层号 | 建筑标高 (m) | 结构标高 H (m) | 层高 (m) | 墙砼等级 | 柱砼等级 | 梁、板砼等级 | 降板及备注 |",
+            "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+        ]
+        for st in st_rows:
+            ae = st.get("arch_elev_m")
+            se = st.get("struct_elev_m")
+            sh = st.get("story_height_m")
+            ae_s = ("±0.000" if abs(float(ae)) < 1e-4 else f"{float(ae):.3f}") if ae not in (None, "") else "-"
+            se_s = ("±0.000" if abs(float(se)) < 1e-4 else f"{float(se):.3f}") if se not in (None, "") else "-"
+            sh_s = f"{float(sh):.3f}" if sh not in (None, "", "-") else "-"
+            lines.append(
+                f"| **{st.get('story', '')}** | `{ae_s}` | **`{se_s}`** | `{sh_s}` | `{st.get('wall_concrete', '-') or '-'}` | `{st.get('column_concrete', '-') or '-'}` | `{st.get('beam_slab_concrete', '-') or '-'}` | {st.get('drop_note', '-') or '-'} |"
+            )
+        for fn in story_tbl.get("footnotes") or []:
+            lines.append(f"- {fn}")
+
     lines += ["", f"## 二、新旧规范演进对比（按 {cls_desc}）"]
     code_items = ir.get("code_comparisons", [])
     if code_items:
@@ -303,6 +329,24 @@ def render_markdown(ir: dict) -> str:
                 ]
                 for k, th_s, bx, by in st["panel_rows"]:
                     lines.append(f"| `{k}` | {th_s} | `{bx}` | `{by}` |")
+
+    details_list = ir.get("details") or []
+    if details_list:
+        lines += [
+            "",
+            "## 七、结构节点大样转绘清单",
+            "| 编号 | 详图名称 | 比例 | 主要配筋与标高标注摘要 |",
+            "| :--- | :--- | :---: | :--- |",
+        ]
+        for idx_d, det in enumerate(details_list, 1):
+            did = det.get("detail_id", f"D{idx_d}")
+            ttl = det.get("title", "节点大样")
+            sub = f"（{det['subtitle']}）" if det.get("subtitle") else ""
+            sc_s = f"1:{int(float(det.get('scale', 20)))}"
+            callouts = [_fmt_rebar_cn(rc.get("text")) for rc in det.get("rebar_callouts", []) if rc.get("text")]
+            elevs = [str(el.get("text")) for el in det.get("elevations", []) if el.get("text")]
+            summ = "；".join(callouts[:4] + ([f"标高:{'/'.join(elevs)}"] if elevs else [])) or "-"
+            lines.append(f"| `{did}` | {ttl}{sub} | `{sc_s}` | {summ} |")
     return "\n".join(lines) + "\n"
 
 
@@ -467,6 +511,45 @@ def render_html(ir: dict, base_dir: Path) -> str:
     {"".join(blocks)}
   </section>"""
 
+    story_tbl_html = ""
+    story_tbl = ir.get("story_table")
+    if story_tbl and story_tbl.get("stories"):
+        st_rows = list(story_tbl["stories"])
+        if all(s.get("struct_elev_m") is not None for s in st_rows):
+            st_rows = sorted(st_rows, key=lambda s: float(s["struct_elev_m"]), reverse=True)
+        else:
+            st_rows = list(reversed(st_rows))
+        st_trs = []
+        div_st = str(story_tbl.get("divider_after_story", ""))
+        for st in st_rows:
+            ae = st.get("arch_elev_m")
+            se = st.get("struct_elev_m")
+            sh = st.get("story_height_m")
+            ae_s = ("±0.000" if abs(float(ae)) < 1e-4 else f"{float(ae):.3f}") if ae not in (None, "") else "-"
+            se_s = ("±0.000" if abs(float(se)) < 1e-4 else f"{float(se):.3f}") if se not in (None, "") else "-"
+            sh_s = f"{float(sh):.3f}" if sh not in (None, "", "-") else "-"
+            row_style = ' style="border-top:2.5px solid #c026d3;"' if (div_st and str(st.get("story", "")) == div_st) else ""
+            st_trs.append(
+                f"<tr{row_style}>"
+                f"<td style='text-align:center'><strong>{esc(str(st.get('story', '')))}</strong></td>"
+                f"<td style='text-align:center'><code>{esc(ae_s)}</code></td>"
+                f"<td style='text-align:center'><strong><code>{esc(se_s)}</code></strong></td>"
+                f"<td style='text-align:center'><code>{esc(sh_s)}</code></td>"
+                f"<td style='text-align:center'>{esc(str(st.get('wall_concrete', '-') or '-'))}</td>"
+                f"<td style='text-align:center'>{esc(str(st.get('column_concrete', '-') or '-'))}</td>"
+                f"<td style='text-align:center'>{esc(str(st.get('beam_slab_concrete', '-') or '-'))}</td>"
+                f"<td>{esc(str(st.get('drop_note', '-') or '-'))}</td>"
+                f"</tr>"
+            )
+        fn_html = "".join(f"<p style='margin:4px 0;font-size:12.5px;color:#475569;'>{esc(str(fn))}</p>" for fn in (story_tbl.get("footnotes") or []))
+        story_tbl_html = f"""
+    <h3 style="margin:18px 0 8px;color:#1e3a8a;">{esc(str(story_tbl.get('title', '结构层高及混凝土强度等级表')))}</h3>
+    <table>
+      <thead><tr><th style="text-align:center">层号</th><th style="text-align:center">建筑标高(m)</th><th style="text-align:center">结构标高H(m)</th><th style="text-align:center">层高(m)</th><th style="text-align:center">墙砼等级</th><th style="text-align:center">柱砼等级</th><th style="text-align:center">梁、板砼等级</th><th>降板及备注</th></tr></thead>
+      <tbody>{"".join(st_trs)}</tbody>
+    </table>
+    {fn_html}"""
+
     has_legacy_conc = any(("#" in str(c.get("original_grade", "")) or "号" in str(c.get("original_grade", ""))) for c in mat.get("concrete", []))
     legacy_note_html = (
         '<div style="background:#fffbeb;border:1px solid #fcd34d;color:#92400e;padding:12px 16px;border-radius:8px;margin-top:12px;font-size:13.5px;">'
@@ -505,6 +588,28 @@ def render_html(ir: dict, base_dir: Path) -> str:
         if diff_cards
         else "<p style='color:#475569;font-size:14px;'>现有图纸范围内暂未检出明显图面矛盾项（未提供建筑图时已自动跳过建结比对）。</p>"
     )
+
+    details_sec_html = ""
+    details_list = ir.get("details") or []
+    if details_list:
+        d_trs = []
+        for idx_d, det in enumerate(details_list, 1):
+            did = str(det.get("detail_id", f"D{idx_d}"))
+            ttl = str(det.get("title", "节点大样"))
+            sub = f"（{det['subtitle']}）" if det.get("subtitle") else ""
+            sc_s = f"1:{int(float(det.get('scale', 20)))}"
+            callouts = [_fmt_rebar_cn(rc.get("text")) for rc in det.get("rebar_callouts", []) if rc.get("text")]
+            elevs = [str(el.get("text")) for el in det.get("elevations", []) if el.get("text")]
+            summ = "；".join(callouts[:4] + ([f"标高:{'/'.join(elevs)}"] if elevs else [])) or "-"
+            d_trs.append(
+                f"<tr><td><code>{esc(did)}</code></td><td>{esc(ttl + sub)}</td>"
+                f"<td style='text-align:center'><code>{esc(sc_s)}</code></td><td>{esc(summ)}</td></tr>"
+            )
+        details_sec_html = (
+            "<section><h2>七、结构节点大样转绘清单</h2>"
+            "<table><thead><tr><th>编号</th><th>详图名称</th><th style='text-align:center'>比例</th><th>主要配筋与标高标注摘要</th></tr></thead>"
+            f"<tbody>{''.join(d_trs)}</tbody></table></section>"
+        )
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -561,6 +666,7 @@ def render_html(ir: dict, base_dir: Path) -> str:
       <thead><tr><th>材料类别</th><th>适用部位 / 符号</th><th>原设计标注</th><th>等效换算与安全提示</th></tr></thead>
       <tbody>{"".join(mat_rows)}</tbody>
     </table>
+    {story_tbl_html}
     {legacy_note_html}
   </section>
 
@@ -580,6 +686,7 @@ def render_html(ir: dict, base_dir: Path) -> str:
   </section>
   {missing_sec_html}
   {slab_tbl_sec_html}
+  {details_sec_html}
 </div>
 </body>
 </html>"""

@@ -15,11 +15,35 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
 VALID_REBAR_GRADES = {"HPB235", "HRB335", "HPB300", "HRB400", "HRB400E", "HRB500", "CRB_OLD", "UNKNOWN"}
 DEPRECATED_REBAR_GRADES = {"HPB235", "HRB335", "CRB_OLD"}
+RAW_UNICODE_REBAR_RE = re.compile(r"[Φφ∮∅]")
+
+ERROR_FIX_HINTS: dict[str, str] = {
+    "META_NO_NAME": "在 project_meta.project_name 中填入工程名称字符串。",
+    "META_BAD_TEXT_MODE": "将 project_meta.text_size_mode 改为 'adaptive' 或 'fixed'，fixed_text_height_mm 设为 1.0~6.0。",
+    "MAT_NO_REBAR": "在 materials.rebar 中补充原图钢筋牌号（如 HPB235/HRB335/HRB400）；若确无总说明，改设 project_meta.input_mode='partial'。",
+    "MAT_UNKNOWN_REBAR": "仅允许 HPB235/HRB335/HPB300/HRB400/HRB400E/HRB500/CRB_OLD/UNKNOWN。",
+    "GRID_TOO_SMALL": "在 floor.grid.x_axes 与 y_axes 中至少提供 2 条轴线。",
+    "GRID_NON_MONOTONIC": "检查 x_axes/y_axes 的 coord_mm，确保严格从小到大递增。",
+    "GRID_CLOSURE_FAIL": "核对原图各跨分轴距之和与总尺寸，修正 coord_mm 或 closure_check 使差值为 0mm。",
+    "COL_BAD_GRID": "将 column.grid_pos 的 x/y 轴号修正为 floor.grid 中已定义的轴号。",
+    "WALL_BAD_GRID": "将 wall.start_grid/end_grid 的 x/y 轴号修正为 floor.grid 中已定义的轴号。",
+    "BEAM_BAD_GRID": "将 beam.axis_line 或 start_grid/end_grid 的轴号修正为 floor.grid 中已定义的轴号。",
+    "BEAM_BAD_REBAR": "检查 beam.centralized.stirrup.grade，使用规范牌号（如 HPB235/HPB300/HRB400）。",
+    "REBAR_RAW_UNICODE": "严禁在配筋字符串中直接写 Unicode 符号 'Φ'！必须写明牌号格式如 'HPB235-8@150'、'HRB335-20'、'HRB400-25'。",
+    "SLAB_BAD_GRID": "将 slab.boundary_grids.x / y 修正为 floor.grid 中已定义的轴号。",
+    "SLAB_FLOATING_NEG_BAR": "该负筋支座落在无墙无梁空区：核对 edge（left/right/top/bottom）、pos_mm/pos_frac 或补绘漏掉的次梁。",
+    "GZ_WALL_ENVELOPE_MISMATCH": "调整构造柱 section 的 west_mm/east_mm/south_mm/north_mm，使其与相交砖墙外皮 0mm 严格齐平。",
+    "BEAM_OUTSIDE_COLUMN": "调整框架梁 axis_line.offset_mm（或检查框架柱偏心），使梁宽完全落在框架柱侧面以内。",
+    "STORY_HEIGHT_MISMATCH": "检查 story_table.stories 中相邻层 struct_elev_m 之差是否等于 story_height_m（允许 ±5mm 舍入误差）。",
+    "DETAIL_BAD_SCALE": "在 details[] 中设置合法比例数字 scale（1~100，如 20 表示 1:20）。",
+    "DETAIL_EMPTY_GEOM": "每个大样必须至少包含 section_polygons / lines / rebar_lines 之一。",
+}
 
 
 def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
@@ -28,7 +52,17 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
     info: list[dict] = []
 
     def add(bucket: list, code: str, scope: str, msg: str) -> None:
-        bucket.append({"code": code, "scope": scope, "message": msg})
+        item = {"code": code, "scope": scope, "message": msg}
+        if code in ERROR_FIX_HINTS:
+            item["fix_hint"] = ERROR_FIX_HINTS[code]
+        bucket.append(item)
+
+    def _check_rebar_str(val: str | None, scope_str: str) -> None:
+        if not val:
+            return
+        s = str(val)
+        if RAW_UNICODE_REBAR_RE.search(s):
+            add(errors, "REBAR_RAW_UNICODE", scope_str, f"配筋字符串含裸 Unicode 符号（AutoCAD SHX 将乱码为 '?'）: {s}")
 
     # 1. Project meta & materials faithfulness
     meta = ir.get("project_meta", {})
@@ -44,6 +78,17 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
         add(errors, "META_NO_NAME", "project_meta", "缺少工程名称 project_name")
     if not meta.get("design_date"):
         add(warnings, "META_NO_DATE", "project_meta", "缺少原设计日期 design_date，规范年代判定可能不精确")
+    ts_mode = meta.get("text_size_mode")
+    if ts_mode is not None and str(ts_mode).lower() not in {"adaptive", "fixed"}:
+        add(errors, "META_BAD_TEXT_MODE", "project_meta", f"不支持的 text_size_mode: {ts_mode}")
+    f_th = meta.get("fixed_text_height_mm")
+    if f_th is not None:
+        try:
+            f_th_v = float(f_th)
+            if not (1.0 <= f_th_v <= 6.0):
+                add(errors, "META_BAD_TEXT_MODE", "project_meta", f"fixed_text_height_mm={f_th_v} 超出合理纸面字高范围 [1.0, 6.0]mm")
+        except (TypeError, ValueError):
+            add(errors, "META_BAD_TEXT_MODE", "project_meta", f"fixed_text_height_mm 非法数值: {f_th}")
 
     rebar_list = materials.get("rebar", [])
     if not rebar_list:
@@ -182,6 +227,13 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
             st = cent.get("stirrup") or {}
             if st and st.get("grade") not in VALID_REBAR_GRADES:
                 add(errors, "BEAM_BAD_REBAR", f"{fid}/{bid}", f"梁箍筋牌号无效: {st.get('grade')}")
+            for rkey in ("top_continuous", "bottom_continuous", "side_rebar"):
+                _check_rebar_str(cent.get(rkey), f"{fid}/{bid}/{rkey}")
+            for sp in (bm.get("spans") or bm.get("in_situ_spans") or []):
+                for skey in ("left_support_top", "right_support_top", "mid_bottom", "cantilever_top", "mid_top", "stirrup_override", "side_rebar_override"):
+                    _check_rebar_str(sp.get(skey), f"{fid}/{bid}/span/{skey}")
+            for hg in bm.get("hangers", []):
+                _check_rebar_str(hg.get("spec"), f"{fid}/{bid}/hanger")
 
         # Check slabs (grid refs + section sanity + real wall/beam support check!)
         try:
@@ -253,6 +305,13 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
                 th = sl.get("thickness_mm", 0)
                 if th < 60 or th > 400:
                     add(warnings, "SLAB_THICK_ODD", f"{fid}/{sid}", f"现浇板厚 {th}mm 非常规，请核实")
+                br_obj = sl.get("bottom_rebar") or {}
+                _check_rebar_str(sl.get("bottom_x") or (br_obj.get("x") if isinstance(br_obj, dict) else None), f"{fid}/{sid}/bottom_x")
+                _check_rebar_str(sl.get("bottom_y") or (br_obj.get("y") if isinstance(br_obj, dict) else None), f"{fid}/{sid}/bottom_y")
+                _check_rebar_str(sl.get("top_x"), f"{fid}/{sid}/top_x")
+                _check_rebar_str(sl.get("top_y"), f"{fid}/{sid}/top_y")
+                for nb in sl.get("negative_bars", []):
+                    _check_rebar_str(nb.get("spec"), f"{fid}/{sid}/neg_bar")
                 if sup_union is not None and (not bad_ref) and len(xs) == 2 and len(ys) == 2:
                     x0 = x_map[str(xs[0])] + float(bg.get("dx0_mm", 0))
                     x1 = x_map[str(xs[1])] + float(bg.get("dx1_mm", 0))
@@ -426,7 +485,66 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
             pile_str = f" · 桩承台 {cap_cnt} 个 · 桩基 {pile_cnt} 根" if (cap_cnt or pile_cnt) else ""
             add(info, "FOUNDATION_OK", fid, f"基础平面校验通过（条基 {len(fl.get('strip_footings',[]))} 段 · 独基 {len(fl.get('isolated_footings',[]))} 个 · 筏板区 {len(fl.get('raft_zones',[]))} 块{pile_str}）")
 
-    # 4. Unresolved review items
+    # 4. Story Height & Concrete Grade Table mathematical closure check (when present)
+    story_tbl = ir.get("story_table")
+    if story_tbl and story_tbl.get("stories"):
+        st_rows = list(story_tbl["stories"])
+        if all(s.get("struct_elev_m") is not None for s in st_rows):
+            st_rows = sorted(st_rows, key=lambda s: float(s["struct_elev_m"]))
+        st_bad = 0
+        for idx in range(len(st_rows) - 1):
+            cur_s, nxt_s = st_rows[idx], st_rows[idx + 1]
+            e0, e1 = cur_s.get("struct_elev_m"), nxt_s.get("struct_elev_m")
+            sh = cur_s.get("story_height_m")
+            if e0 is not None and e1 is not None and sh not in (None, "", "-"):
+                try:
+                    diff = float(e1) - float(e0)
+                    sh_f = float(sh)
+                    if abs(diff - sh_f) > 0.005:
+                        add(
+                            errors,
+                            "STORY_HEIGHT_MISMATCH",
+                            f"story_table/{cur_s.get('story', idx)}",
+                            f"层号 {cur_s.get('story')} 结构标高差 ({e1:.3f} - {e0:.3f} = {diff:.3f}m) 与标注层高 {sh_f:.3f}m 不闭合！",
+                        )
+                        st_bad += 1
+                except (TypeError, ValueError):
+                    pass
+        if st_bad == 0:
+            e_min = st_rows[0].get("struct_elev_m")
+            e_max = st_rows[-1].get("struct_elev_m")
+            add(
+                info,
+                "STORY_TABLE_OK",
+                "story_table",
+                f"结构层高及混凝土强度等级表数学闭合校验通过（共 {len(st_rows)} 层，结构标高 {e_min}m ~ {e_max}m）",
+            )
+
+    # 4b. Structural Node Details validation (details[])
+    details_list = ir.get("details") or []
+    if details_list:
+        det_bad = 0
+        for idx_d, det in enumerate(details_list):
+            did = str(det.get("detail_id") or det.get("title") or f"D{idx_d + 1}")
+            try:
+                sc_d = float(det.get("scale", 20.0))
+                if not (1.0 <= sc_d <= 100.0):
+                    add(errors, "DETAIL_BAD_SCALE", f"details/{did}", f"大样比例 1:{sc_d} 超出合理范围 [1, 100]")
+                    det_bad += 1
+            except (TypeError, ValueError):
+                add(errors, "DETAIL_BAD_SCALE", f"details/{did}", f"大样比例非法: {det.get('scale')}")
+                det_bad += 1
+            if not (det.get("section_polygons") or det.get("lines") or det.get("rebar_lines")):
+                add(errors, "DETAIL_EMPTY_GEOM", f"details/{did}", "大样缺少几何图元（section_polygons / lines / rebar_lines 均为空）")
+                det_bad += 1
+            for rc in det.get("rebar_callouts", []):
+                _check_rebar_str(rc.get("text"), f"details/{did}/callout")
+            for tx in det.get("texts", []):
+                _check_rebar_str(tx.get("text"), f"details/{did}/text")
+        if det_bad == 0:
+            add(info, "DETAILS_OK", "details", f"结构节点大样校验通过（共 {len(details_list)} 个详图）")
+
+    # 5. Unresolved review items
     unresolved = [r for r in ir.get("review_items", []) if not r.get("resolved_value")]
     if unresolved:
         add(
@@ -455,10 +573,29 @@ def main() -> None:
     parser.add_argument("ir_json", help="Path to IR JSON file")
     parser.add_argument("--out", help="Optional validation report JSON output path")
     parser.add_argument("--partial", action="store_true", help="Allow partial/missing-general-notes IR (downgrade missing rebar grade to warning)")
+    parser.add_argument("--check-modeling", action="store_true", help="Run P2 3D superstructure modeling readiness and alignment checks")
     args = parser.parse_args()
 
     ir_data = json.loads(Path(args.ir_json).read_text(encoding="utf-8"))
     report = validate_ir(ir_data, partial_mode=args.partial)
+
+    if args.check_modeling:
+        from model_core import diagnose_ir_for_modeling
+        m_diag = diagnose_ir_for_modeling(ir_data)
+        report["modeling_diagnostics"] = m_diag
+        for fd in m_diag.get("findings", []):
+            sev = fd.get("severity", "INFO")
+            item = {"code": fd.get("code", "MODELING_CHECK"), "location": "modeling", "message": fd.get("message", "")}
+            if sev == "ERROR":
+                report["errors"].append(item)
+            elif sev in ("DECISION_REQUIRED", "DRAWING_ISSUE", "APPROXIMATION_NOTICE"):
+                report["warnings"].append(item)
+            else:
+                report["info"].append(item)
+        report["summary"]["errors"] = len(report["errors"])
+        report["summary"]["warnings"] = len(report["warnings"])
+        report["summary"]["info"] = len(report["info"])
+        report["passed"] = len(report["errors"]) == 0
 
     out_text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out:

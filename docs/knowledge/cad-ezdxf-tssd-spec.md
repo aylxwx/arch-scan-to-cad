@@ -1,59 +1,34 @@
-# 探索者 TSSD / YJK 兼容结构 CAD 与 `ezdxf` 编程控制规范
+# 公司标准 + 探索者 TSSD / YJK 兼容结构 CAD 与 `ezdxf` 编程控制规范
 
-> **文档状态**：v1.0（Phase 0.1 领域知识基线，2026-12-01）
-> **适配环境**：AutoCAD + 探索者 TSSD（默认内置标准，支持 `.dwt`/`.dxf` 样板覆盖），兼顾中望/浩辰及未来盈建科 YJK 导图。
+> **文档状态**：v2.0（`ADR-018` 公司标准优先 + 语义图层严格分离，2026-12-06）
+> **适配环境**：第一优先遵循公司标准样板 `图层线形.dxf`；未定义项按探索者 TSSD / `22G101` 补齐；完整机器可读清单见 [.agents/skills/arch-scan-to-cad/references/layer-standard.json](../../.agents/skills/arch-scan-to-cad/references/layer-standard.json)，详版制图与门禁细则见 [.agents/skills/arch-scan-to-cad/references/cad-tssd-22g101.md](../../.agents/skills/arch-scan-to-cad/references/cad-tssd-22g101.md)。
 
 ---
 
-## 1. DXF 基础环境与比例约定
+## 1. DXF 基础环境与全局线型比例约定
 
 | 配置项 | 标准取值 | 说明与避坑要点 |
 | :--- | :--- | :--- |
 | **DXF 版本** | `R2010` (`AC1024`) | `ezdxf.new("R2010", setup=True)`；原生 UTF-8 中文支持，全版本 AutoCAD / TSSD / YJK 无警告打开 |
-| **`setup=True`** | **必须开启** | 自动初始化标准线型（`CENTER`、`DASHED`、`CENTER2` 等）与建筑斜线标注箭头块 `_ARCHTICK` |
-| **绘图单位** | 毫米（mm） | `$INSUNITS = 4`，`$MEASUREMENT = 1`；模型空间 **1:1 实尺绘制**（如 3900mm 轴距即坐标差 `3900.0`） |
-| **出图比例** | 默认 **1:100**（可配 `1:50`/`1:120`） | 所有图框、文字高度、轴号圆半径与标注比例按比例尺因子 $S = 100$ 统一缩放 |
-| **全局线型比例** | `$LTSCALE = 100`（按 $S$ 调整） | 确保 `CENTER` 轴线点划线与 `DASHED` 虚线在 1:100 模型空间中清晰可见，不糊成实线 |
+| **绘图单位** | 毫米（mm） | `$INSUNITS = 4`，`$MEASUREMENT = 1`；模型空间 **1:1 实尺绘制** |
+| **出图比例** | 默认 **1:100**（大样支持 `1:10`~`1:50`） | 大样以 `sheet_scale / detail_scale` 放大绘制并配合 `DIMLFAC = detail_scale / sheet_scale` 显示真 mm |
+| **全局线型比例** | **`$LTSCALE = 10.0 * scale`（1:100 为 `1000.0`）** | 配套公司自定义线型 `DOTE` (`[2.42, 2.0, -0.2, 0.02, -0.2]`)、`DASHED` (`[0.75, 0.5, -0.25]`)、`DASH` (`[0.35, 0.25, -0.1]`)，`$CELTSCALE=1.0, $PSLTSCALE=0`，彻底根治虚线过密 |
+| **实体填充颜色** | **全部 `color=256`（BYLAYER）** | `ezdxf` 的 `set_solid_fill()` / `set_pattern_fill()` 默认设白（ACI `7`），必须显式传 `color=256` 遵循 `COLU_HATCH`/`WALL_HATCH`/`FLOOR_HATCH`/`DETL_HATCH`/`REIN` 图层色 |
 
 ---
 
-## 2. 标准图层、颜色、线型与线宽体系（TSSD / YJK 兼容）
+## 2. 标准图层与语义分离体系（公司标准优先 + TSSD 语义补齐）
 
-> 图层命名延续探索者 TSSD 与 YJK 转图高频识别关键字（`DOTE`/`COLU`/`WALL`/`BEAM`/`PUB_DIM`/`PUB_TEXT`），颜色采用 AutoCAD 索引色（ACI），支持通过外部样式配置文件或用户 `.dwt`/`.dxf` 样板覆盖。
+- **通用/图框/层高表**：`TITL`(7)、`CGB`(7, 层高表)、`TAB`(83, 配筋/对照表)、`TEXT`(7)、`INDX`(3)、`PUB_TBOX`(7)
+- **轴网**：`AXIS`(9, `DOTE`)、`AXIS_NUM`(7)、`AXIS_TEXT`(7)、`AXIS_DIM`(3)
+- **柱/墙（轮廓与填充严格分层）**：`COLU`(7) + `COLU_HATCH`(253)、`COLU_TH`(7) + `COLU_TH_HATCH`(253)、`COLU_GZ`(6, 填 `COLU_HATCH`)、`COLU_DIM`(3)、`COLU_TEXT`(7)、`WALL`(2) + `WALL_HATCH`(253)、`WALL_HOLE`(7)、`WALL_BEAM`(6)、`WALL_PART`(8, `DASH`)
+- **梁（梁板图模板一致 + 标注语义分层）**：`BEAM`(4, `DASHED`) / `BEAM_CON`(4, `Continuous`)、`BEAM_SE`(144, `DASHED`) / `BEAM_SE_CON`(144, `Continuous`)、`BEAM_CONC_TEXT`(3, 集中标注)、`BEAM_INSITU_TEXT`(2, 原位标注)、`BEAM_ADD`(1, 梁内加粗附加箍筋/吊筋 PL)、`BEAM_ADD_TEXT`(1, 吊筋文字)、`BEAM_QL`(140, `DOTE`)
+- **板与开洞（文字语义五层分离）**：`FLOOR`(7)、`FLOOR_DIM`(80)、`FLOOR_HATCH`(253)、`FLOOR_HOLE`(7, 闭合外框+X叉/楼梯/扶梯符号)、`FLOOR_HOLE_HATCH`(253)、`FLOOR_HOLE_DIM`(110)、`SLAB_REIN_BOT`(6, 50mm PL)、`SLAB_REIN_TOP`(1, 50mm PL)、`SLAB_BOT_TEXT`(6)、`SLAB_TOP_TEXT`(3)、`SLAB_TOP_LEN`(2)、`SLAB_TAG`(4, 精简板号)、`FLOOR_TEXT`(7, 板厚/高差/洞名)、`SLAB_YKB`(150)
+- **基础**：`BASE`(7)、`BASE_BEAM`(4, `DASHED`)、`BASE_DIM`(3)、`BASE_TEXT`(7)、`CAP`(50)、`CAP_TEXT`(7)、`PILE`(134)、`PILE_AXIS`(210, `DOTE`)、`FND_RAFT`(8, `DASH`)
+- **大样**：`DETL`(7)、`DETL_AXIS`(200, `DOTE`)、`DETL_HATCH`(253)、`REIN`(1, 加粗 PL+红实心圆点)、`DETL_DIM`(3)、`DETL_TEXT`(7)
+- **校核（不打印）**：`CHECK_REVIEW`(1)、`CHECK_ARCH_DIFF`(30)、`CHECK_ORIG_TAG`(9)、`REF_UNDERLAY`(8)
 
-| 分组 | 图层名 | 中文含义 | ACI 颜色 | 线型 | 线宽 (mm) | 打印 | 用途与 YJK 衔接要点 |
-| :--- | :--- | :--- | :---: | :--- | :---: | :---: | :--- |
-| **基准** | **`DOTE`** | 定位轴线 | `1` (红) | `CENTER` | 0.15 | 是 | 定位轴网，TSSD/YJK 标准首选识别层 |
-| | **`AXIS_TEXT`** | 轴号与圆圈 | `2` (黄) | `Continuous` | 0.18 | 是 | 轴号圆、跳号/分数轴号文字 |
-| | **`PUB_DIM`** | 尺寸标注 | `3` (绿) | `Continuous` | 0.15 | 是 | 三道尺寸线（细部/轴间/总尺寸） |
-| | **`PUB_TEXT`** | 通用文字说明 | `7` (白) | `Continuous` | 0.25 | 是 | 图名、图纸说明、**历史材料牌号保真声明框** |
-| | **`PUB_TBOX`** | 图框与标题栏 | `7` (白) | `Continuous` | 0.35 | 是 | A0/A1/A1加长标准图框与简化图签 |
-| **竖向** | **`COLU`** | RC 框架柱 | `2` (黄) | `Continuous` | 0.40 | 是 | 闭合 `LWPOLYLINE` + 实心或斜线填充（兼容 YJK 识柱） |
-| | **`COLU_GZ`** | 构造柱 (`GZ`/`YGZ`) | `6` (洋红) | `Continuous` | 0.35 | 是 | **与 `COLU` 分层**，防止 YJK 误将构造柱识作框架柱 |
-| | **`WALL`** | 承重砖墙 / 剪力墙 | `7` (白) | `Continuous` | 0.40 | 是 | 按 240/370/490 真实墙厚双线绘制，洞口准确断开 |
-| | **`WALL_PART`** | 轻质非承重隔墙 | `8` (灰) | `DASHED` | 0.15 | 是 | 仅作隔墙荷载与建结核对参考，不混入承重墙 |
-| | **`COLU_TEXT`** | 柱墙编号标注 | `3` (绿) | `Continuous` | 0.20 | 是 | `KZ1`、`GZ1`、墙厚标注及截面注写 |
-| | **`COLU_DIM`** | 柱偏心定位尺寸 | `3` (绿) | `Continuous` | 0.15 | 是 | 偏心框架柱 `b1/b2`、`h1/h2` 相对轴线偏心定位尺寸（对标 TSSD `COLU_DIM`） |
-| **梁** | **`BEAM`** | 框架梁 / 现浇次梁 | `4` (青) | `Continuous` | 0.35 | 是 | 梁双轮廓线（梁平法图用粗实线，板图作参考底图可虚线或淡色） |
-| | **`BEAM_QL`** | 砌体圈梁 (`QL`) | `140` (蓝青) | `CENTER2` | 0.25 | 是 | 沿墙圈梁示意线与编号，与现浇梁分层 |
-| | **`BEAM_TEXT`** | 梁平法集中/原位标注 | `3` (绿) | `Continuous` | 0.20 | 是 | 集中标注引线、原位支座筋/跨中筋/单跨变截面文字 |
-| | **`BEAM_ADD`** | 吊筋与附加箍筋 | `1` (红) | `Continuous` | 0.25 | 是 | 主次梁交接 `3+3` 附加箍筋红短线与吊筋折线 |
-| **板** | **`SLAB_EDGE`** | 板轮廓与板洞/降板线 | `8` (灰) | `Continuous` | 0.25 | 是 | 降板区边线、楼梯洞/井道洞对角线 |
-| | **`SLAB_HATCH`** | 降板区点状填充 | `253` (淡灰) | `Continuous` | 0.13 | 是 | 卫生间/阳台等降板现浇区 `DOTS` 点状填充（推荐 `scale=280.0`，对标 TSSD `HATCH`） |
-| | **`SLAB_REIN_BOT`** | 现浇板底筋线 | `6` (洋红) | `Continuous` | 0.50 | 是 | 板底筋加粗 `50mm PL` 及 45° 弯钩（与板面负筋分层分色） |
-| | **`SLAB_REIN_TOP`** | 现浇板支座负筋/跨板筋 | `1` (红) | `Continuous` | 0.50 | 是 | 板支座负筋与跨板受力筋 `50mm PL` 及 90° 弯钩（对标 TSSD `FLOOR_UP_REIN`） |
-| | **`SLAB_TEXT`** | 板厚/标高/板筋文字 | `3` (绿) | `Continuous` | 0.20 | 是 | 非默认板厚 `h=xxx`、标高高差、负筋规格与伸出长度 |
-| | **`SLAB_YKB`** | 预制空心板 (`YKB`) | `150` (亮蓝) | `Continuous` | 0.20 | 是 | 简洁范围对角线 + 跨向双向承重箭线及型号/板长文字（无冗余贴墙虚线框） |
-| **基础** | **`FND_STRIP`** | 条形基础外轮廓与台阶 | `5` (蓝) | `Continuous` | 0.30 | 是 | `J1~J7`/`1-1~8-8` 外边经 `shapely` 并集闭合，内横基齐平纵基零探头 |
-| | **`FND_ISO`** | 独立基础与多桩承台 (`ZJ`/`KZJ`) | `2` (黄) | `Continuous` | 0.35 | 是 | 独立基础外框/内阶梯/四棱台斜脊线（相邻偏心独基自动布尔融合为联基）及多桩承台外轮廓 |
-| | **`FND_PILE`** | 预制方桩 / 灌注桩位 | `1` (红) | `Continuous` | 0.25 | 是 | 承台下预制方桩（如 `450×450` 含对角定位叉线）或圆桩轮廓与桩位标注 |
-| | **`FND_BEAM`** | 基础梁与地梁 (`JL`/`KL`) | `4` (青) | `Continuous` | 0.35 | 是 | 基础梁/柱下拉梁，与上部 `BEAM` 分层 |
-| | **`FND_RAFT`** | 局部加厚筏板区 | `8` (灰) | `DASHED` | 0.20 | 是 | `h=350/450/500` 局部筏板范围虚线与对角配筋标注 |
-| | **`FND_TEXT`** | 基础编号、承台与筏板文字 | `3` (绿) | `Continuous` | 0.20 | 是 | `J1~J7`、`ZJ1`、`KZJ1~11` 及筏板配筋标注 |
-| **校核** | **`CHECK_REVIEW`** | **关口二审校云线层** | `1` (红) | `Continuous` | 0.35 | **否** | 存疑/遮挡/缺页/校验警告的修订云线与文字，一键关闭即出正图 |
-| | **`CHECK_ARCH_DIFF`** | **建结冲突标记层** | `30` (橙红) | `Continuous` | 0.35 | **否** | P1.5 建筑/结构差异定位框与冲突编号 |
-| | **`CHECK_ORIG_TAG`** | 原图编号追溯层 | `9` (浅灰) | `Continuous` | 0.13 | **否** | 保留原图板筋圆圈编号 `(1)`/`(21)` 供核图对照 |
-| | **`REF_UNDERLAY`** | 原图对齐底图参照层 | `8` (灰) | `Continuous` | 0.13 | **否** | 按四角轴网缩放对齐的原始扫描 PNG 光栅底图（默认可关闭） |
+> 下方第 3 节起保留历次实图校准的字体基线、布尔闭合与避让工程笔记；最新 15 项自动化门禁已固化于 `scripts/audit_dxf.py`。
 
 ---
 
