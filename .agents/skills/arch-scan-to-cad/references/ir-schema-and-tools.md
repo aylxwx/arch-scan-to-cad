@@ -158,16 +158,37 @@ python scripts/render_dxf.py outputs/<case>/ir.json \
 # 3. Layer-2 一键 15 项 DXF 质量硬审计（附 --ir 同步校验全楼梁内吊筋零探出；固定大字号可加 --allow-fixed-overlap）
 python scripts/audit_dxf.py outputs/<case>/<case>_v1.dxf --scale 100 --ir outputs/<case>/ir.json --out outputs/<case>/audit.json
 
-# 4. 生成 P1.5 离线 HTML + Markdown 工程审计报告
+# 4. 生成 P1.5 离线 HTML + Markdown 工程审计报告（HTML 内置本地暂存与一键导出 decisions.json）
 python scripts/render_report.py outputs/<case>/ir.json \
   --out-md outputs/<case>/<case>_report.md \
   --out-html outputs/<case>/<case>_report.html
+
+# 5. 进阶闭环与加固工具（按需启用）
+# 5a. 一键原图叠图核查（支持 2 点相似 / 3 点仿射 / 4 点单应性纠偏 + 2x2 局部放大切片）
+python scripts/preprocess.py overlay --image <scan.png> --ir outputs/<case>/ir.json --floor F02 \
+  --anchors '[{"grid":["1","A"],"px":[150,680]},{"grid":["3","A"],"px":[1050,670]},{"grid":["1","B"],"px":[170,140]},{"grid":["3","B"],"px":[1030,150]}]' \
+  --out outputs/<case>/overlay.png --grid-crops outputs/<case>/overlay_crops
+
+# 5b. 设计师 HTML 裁决回写 IR（闭环重出图）
+python scripts/apply_decisions.py outputs/<case>/ir.json decisions.json --out outputs/<case>/ir_resolved.json
+
+# 5c. 改造加固「原图实配 vs 现行计算」强度折算配筋缺口热力图（红/黄/绿 DXF + MD/CSV）
+python scripts/check_capacity_gap.py --ir outputs/<case>/ir.json --calc calc_demand.csv \
+  --out-dxf outputs/<case>/gap_heatmap.dxf --out-md outputs/<case>/gap_report.md --out-csv outputs/<case>/gap_list.csv
+
+# 5d. 全楼结构材料工程量估算清册（BOM：砼/砌体/现浇板面积/原牌号钢筋分直径估算重量）
+python scripts/export_bom.py outputs/<case>/ir.json \
+  --out-md outputs/<case>/bom.md --out-csv outputs/<case>/bom.csv --out-table-json outputs/<case>/bom_table.json
+
+# 5e. 历史老旧 DXF 逆向提取轴网/柱/梁骨架为 IR 草案
+python scripts/import_legacy_dxf.py <legacy.dxf> --out outputs/<case>/draft_ir.json
 ```
 
 ### 3.2 「报错码 → 精确修复」弱模型零猜错决策表
 
 | 报错码（来源） | 含义 | 精确修复动作 |
 | :--- | :--- | :--- |
+| `SCHEMA_VIOLATION` (`validate_ir`) | IR 顶层或构件字段不满足 `scripts/core/ir_schema.json` Draft-2020-12 契约 | 按报错 `scope` 路径补齐必填键或修正字段类型 |
 | `GRID_CLOSURE_FAIL` (`validate_ir`) | 分轴距之和 != 总尺寸 | 复核四向轴网条带，修正 `x_axes`/`y_axes` `coord_mm` 使差值为 `0mm` |
 | `REBAR_RAW_UNICODE` (`validate_ir`) | IR 混入裸 Unicode `Φ` | 全部替换为 `HPB235-d` / `HRB335-d` / `HRB400-d`（严禁写 `Φ`） |
 | `SLAB_FLOATING_NEG_BAR` (`validate_ir`) | 板负筋落于无墙无梁空区 | 检查 `edge` / `pos_mm` 或补绘遗漏次梁 |

@@ -114,4 +114,4 @@ description: >-
 每次建模完成后，必须向用户清晰交付：
 1. **模型产物路径**（`.ydb` 文件 / Agent 插件脚本）与 **几何反演核验结论 + 各层预览图链接**；
 2. **`*_manifest.md` 核对与近似告知单链接**，明确列出所有近似项（如 `200# → C20`、无梁挑板封边虚梁、半层短梯柱处理等）及在软件界面中的具体修改入口；
-3. **下一步衔接指引**：导入软件后的总信息复核位置、二期建筑荷载补充方式，以及在鉴定加固模块导入 `22G101 DXF` 挂接实配钢筋的操作路径。
+3. **自动同步导出的 `*_rebar_manifest.json` 既有实配承载力清单**：在 YJK/PKPM 完成现行规范配筋计算后，可直接运行 `scripts/check_capacity_gap.py --ir <ir.json> --calc <calc.csv> --out-dxf <gap_heatmap.dxf>` 生成按历史牌号强度折算（$\eta = f_{y,\text{orig}} A_{s,\text{orig}} / f_{y,\text{calc}} A_{s,\text{calc}}$）的红/黄/绿改造加固配筋缺口热力图与优先级清单。

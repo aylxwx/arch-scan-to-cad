@@ -124,18 +124,29 @@ def _build_stdflr_para_rows_and_str(st: dict[str, Any]) -> tuple[list[tuple[int,
 
 
 def _map_project_para_updates(model: dict[str, Any], max_id: int) -> dict[int, str]:
-    """将总体抗震、风荷载与结构体系参数映射为已实测验证的 tblProjectPara 明文键值。"""
+    """将总体抗震、风荷载与结构体系参数映射为已实测验证的 tblProjectPara 明文键值（兼容中文与罗马数字）。"""
+    from core.material_parser import normalize_seismic_text
     cp = model["calc_params"]
     rough_map = {"A": "20101", "B": "20102", "C": "20103", "D": "20104"}
-    site_map = {"I0": "30301", "I": "30302", "I1": "30302", "II": "30303", "III": "30304", "IV": "30305"}
+    site_map = {
+        "I0": "30301", "I": "30302", "I1": "30302", "一类": "30302",
+        "II": "30303", "二类": "30303", "2类": "30303",
+        "III": "30304", "三类": "30304", "3类": "30304",
+        "IV": "30305", "四类": "30305", "4类": "30305",
+    }
     grade_map = {
-        "1": "70101", "一": "70101", "一级": "70101",
-        "2": "70102", "二": "70102", "二级": "70102",
-        "3": "70103", "三": "70103", "三级": "70103",
-        "4": "70104", "四": "70104", "四级": "70104",
+        "特一": "70100", "特一级": "70100",
+        "1": "70101", "一": "70101", "一级": "70101", "1级": "70101", "一级抗震": "70101",
+        "2": "70102", "二": "70102", "二级": "70102", "2级": "70102", "二级抗震": "70102",
+        "3": "70103", "三": "70103", "三级": "70103", "3级": "70103", "三级抗震": "70103",
+        "4": "70104", "四": "70104", "四级": "70104", "4级": "70104", "四级抗震": "70104",
         "5": "70105", "非抗震": "70105",
     }
-    group_map = {"1": "1", "一": "1", "第一组": "1", "2": "2", "二": "2", "第二组": "2", "3": "3", "三": "3", "第三组": "3"}
+    group_map = {
+        "1": "1", "一": "1", "一组": "1", "第一组": "1",
+        "2": "2", "二": "2", "二组": "2", "第二组": "2",
+        "3": "3", "三": "3", "三组": "3", "第三组": "3",
+    }
 
     inten = int(cp["seismic_intensity"])
     pga = float(cp["pga_g"])
@@ -148,20 +159,25 @@ def _map_project_para_updates(model: dict[str, Any], max_id: int) -> dict[int, s
     else:
         inten_code = "30206"
 
+    site_key = normalize_seismic_text(cp.get("site_class")).upper().replace("类", "类")
+    grp_key = normalize_seismic_text(cp.get("seismic_group"))
+    fg_key = normalize_seismic_text(cp.get("frame_seismic_grade"))
+    wg_key = normalize_seismic_text(cp.get("wall_seismic_grade"))
+
     return {
         2: str(model["project_name"])[:60],
         4: str(max_id),
         101: str(model["yjk_system_code"]),
         201: rough_map.get(str(cp["wind_roughness"]).upper(), "20102"),
         202: f"{float(cp['wind_w0_kn_m2']):.4f}",
-        301: group_map.get(str(cp["seismic_group"]).strip(), "1"),
+        301: group_map.get(grp_key, "1"),
         302: inten_code,
-        303: site_map.get(str(cp["site_class"]).strip().upper(), "30303"),
+        303: site_map.get(site_key, site_map.get(site_key.replace("类", ""), "30303")),
         305: f"{float(cp['damping_ratio']):.4f}",
         306: f"{float(cp['damping_ratio']):.4f}",
         403: str(len(model["stories"])),
-        701: grade_map.get(str(cp["frame_seismic_grade"]).strip(), "70103"),
-        702: grade_map.get(str(cp["wall_seismic_grade"]).strip(), "70103"),
+        701: grade_map.get(fg_key, "70103"),
+        702: grade_map.get(wg_key, "70103"),
     }
 
 
@@ -194,7 +210,7 @@ def write_normalized_model_to_ydb(
             "tblWallSect", "tblWallSeg", "tblWallHoleDef", "tblWallHole",
             "tblSlab", "tblSlabHoleDef", "tblSlabHole",
         ):
-            cur.execute(f"DELETE FROM '{tbl_clear}'")
+            cur.execute(f'DELETE FROM "{tbl_clear}"')
         cur.execute("DELETE FROM tblProperty WHERE Name != 'ENCURSNSTR'")
 
         # 1. 写入全局截面定义表
@@ -642,6 +658,14 @@ def main() -> None:
     manifest_path = Path(args.manifest) if args.manifest else out_ydb.with_name(f"{out_ydb.stem}_manifest.md")
     manifest_md = render_modeling_manifest_md(model, stats)
     manifest_path.write_text(manifest_md, encoding="utf-8")
+
+    rebar_manifest_path = out_ydb.with_name(f"{out_ydb.stem}_rebar_manifest.json")
+    try:
+        from check_capacity_gap import export_rebar_manifest
+        export_rebar_manifest(ir, rebar_manifest_path)
+        print(f"[OK] 同步导出原图实配钢筋承载力清单: {rebar_manifest_path}")
+    except Exception as exc:
+        print(f"[WARN] 导出原图实配钢筋清单跳过: {exc}", file=sys.stderr)
 
     print(f"[OK] 成功生成上部结构 .ydb 模型: {out_ydb}")
     print(f"[OK] 同步生成建模核对与近似参数告知单: {manifest_path}")

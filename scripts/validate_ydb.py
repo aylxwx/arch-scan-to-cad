@@ -210,7 +210,7 @@ def roundtrip_verify_against_ir(
                 cs = col_sects[int(sect_id)]
                 cx, cy = jx + float(ecc_x or 0), jy + float(ecc_y or 0)
                 if cs["kind"] == 3:
-                    poly = Point(cx, cy).buffer(0.5 * cs["b"], resolution=24)
+                    poly = Point(cx, cy).buffer(0.5 * cs["b"], quad_segs=24)
                 else:
                     poly = sbox(cx - 0.5 * cs["b"], cy - 0.5 * cs["h"], cx + 0.5 * cs["b"], cy + 0.5 * cs["h"])
                 ydb_col_polys.append(poly)

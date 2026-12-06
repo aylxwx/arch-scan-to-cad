@@ -142,10 +142,42 @@ def _inspect_yjk_install(yjk_dir: Path) -> dict[str, Any]:
     }
 
 
+def _find_bounded(root: Path, rel_patterns: list[tuple[str, ...]], max_depth: int = 3) -> list[Path]:
+    """Bounded-depth file search preventing multi-minute hangs on large install directories."""
+    hits: list[Path] = []
+    if not root.is_dir():
+        return hits
+
+    def _walk(cur: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        for parts in rel_patterns:
+            cand = cur.joinpath(*parts)
+            if cand.is_file():
+                hits.append(cand)
+        if depth == max_depth:
+            return
+        try:
+            for ch in cur.iterdir():
+                if ch.is_dir() and not ch.name.startswith("."):
+                    _walk(ch, depth + 1)
+        except OSError:
+            pass
+
+    _walk(root, 0)
+    return hits
+
+
 def _inspect_pkpm_install(pkpm_dir: Path) -> dict[str, Any]:
-    base_py_cands = list(pkpm_dir.glob("**/PKPMMCP/Base.py"))
-    api_py_cands = list(pkpm_dir.glob("**/APIPyInterface*.pyd")) + list(pkpm_dir.glob("**/APIPyInterface.py"))
-    jwscycle_cands = list(pkpm_dir.glob("**/JWSCYCLE.exe"))
+    base_py_cands = _find_bounded(pkpm_dir, [("PKPMMCP", "Base.py")], max_depth=3)
+    api_py_cands = _find_bounded(pkpm_dir, [("APIPyInterface.py",), ("APIPyInterface.pyd",)], max_depth=3)
+    if not api_py_cands:
+        # 匹配带 Python 版本后缀的 APIPyInterface*.pyd（限 3 层）
+        for depth_pat in ("APIPyInterface*.pyd", "*/APIPyInterface*.pyd", "*/*/APIPyInterface*.pyd"):
+            api_py_cands.extend(pkpm_dir.glob(depth_pat))
+            if api_py_cands:
+                break
+    jwscycle_cands = _find_bounded(pkpm_dir, [("JWSCYCLE.exe",)], max_depth=3)
     return {
         "path": str(pkpm_dir),
         "name": pkpm_dir.name,
@@ -220,7 +252,16 @@ def _check_running_processes() -> dict[str, bool]:
 
 def dump_pkpm_base_py_signatures(base_py_path: Path) -> dict[str, Any]:
     """只读 AST 解析 PKPM 2027R1+ 内置 PKPMMCP/Base.py 的真实类与方法签名。"""
-    src = base_py_path.read_text(encoding="utf-8", errors="ignore")
+    raw_bytes = base_py_path.read_bytes()
+    src = None
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
+        try:
+            src = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if src is None:
+        src = raw_bytes.decode("utf-8", errors="ignore")
     tree = ast.parse(src, filename=str(base_py_path))
     classes: list[dict[str, Any]] = []
     functions: list[dict[str, Any]] = []
@@ -239,17 +280,19 @@ def dump_pkpm_base_py_signatures(base_py_path: Path) -> dict[str, Any]:
         if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
             methods = []
             for item in node.body:
-                if isinstance(item, ast.FunctionDef) and not item.name.startswith("_"):
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
                     methods.append({
                         "name": item.name,
                         "args": fmt_args(item.args),
+                        "is_async": isinstance(item, ast.AsyncFunctionDef),
                         "doc": (ast.get_docstring(item) or "")[:200],
                     })
             classes.append({"class": node.name, "methods": methods})
-        elif isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
             functions.append({
                 "name": node.name,
                 "args": fmt_args(node.args),
+                "is_async": isinstance(node, ast.AsyncFunctionDef),
                 "doc": (ast.get_docstring(node) or "")[:200],
             })
 

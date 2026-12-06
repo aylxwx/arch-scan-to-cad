@@ -277,6 +277,30 @@
 
 ---
 
+## ADR-020：Phase B 唯一事实源（SSOT）内核 + 30× 性能优化 + 自动化测试套件 + Phase C 改造加固高价值工具链
+- **日期**：2026-12-07
+- **状态**：已采用（全仓 `pytest tests -v` 21/21 全绿 0 告警，并在 `simple05 v12` 实测验收通过）
+- **背景**：在 Phase A 清零全部 28 项 P0 缺陷后，进一步按第一性原理审查蓝图一次性解决底层架构债（多处复制常量、`jsonschema` 未启用、`model_core.py` 98 秒热点、缺自动化测试）并补齐既有建筑改造加固场景的高价值闭环工具。
+- **决策**：
+  1. **抽出 `scripts/core/` SSOT 共享内核与正式 JSON Schema**：
+     - `scripts/core/layer_standard.py` 动态读取 `.agents/skills/arch-scan-to-cad/references/layer-standard.json`，统一驱动 `render_dxf.py`、`audit_dxf.py`、`check_capacity_gap.py`；
+     - `scripts/core/material_parser.py` 统一混凝土/砌体/抗震文本与钢筋面积-承载力（`parse_rebar_area_mm2`，严格保留 `UNKNOWN -> fy=None` 零篡改）解析；
+     - `scripts/core/geom_engine.py` 统一偏移法向、网格点解析、条带多边形与墙/板/楼层分类；
+     - `scripts/core/ir_schema.json` 正式激活 `jsonschema.Draft202012Validator` 前置结构契约校验。
+  2. **核心算法提速 30× 与工程细节加固**：
+     - `model_core.py` 引入 2D 空间哈希与包围盒预过滤，`simple05 v12` 全楼建模归一化耗时从 **`98.27s` 压降至 `3.21s`（30.6× 提速）**；同步修正反序悬挑 `ext_s/ext_e` 交换、`free_edges` 最近轴吸附及 `render_dxf.py` `O(N)` 空间端点 L 角哈希；
+     - `probe_env.py` 改为限深 3 层扫描并支持 GBK/UTF-8 回退与 `async def` AST 提取；`validate_yjk_db.py` 失败返回非零退出码 `2`；清理全部 Shapely 2.2 `resolution=` 弃用告警。
+  3. **Phase C 五大改造加固与闭环增值能力**：
+     - `scripts/preprocess.py`：4× 下采样快速背景除法去阴影 + 自动识别反相晒蓝图（深蓝底白线）+ `axis-bands` 竖向长边二分 + **`overlay` 子命令**（支持 2 点相似 / 3 点仿射 / 4+ 点单应性将 IR 投影回原扫描图并输出 RMS 像素误差与 2×2 局部切片）；
+     - `scripts/render_report.py` + **`scripts/apply_decisions.py`**：HTML 报告内置零依赖 `localStorage` 自动暂存与一键导出 `decisions.json`，MD 表格 `|` 转义与双安全警示条对齐，支持裁决/存疑/字段补丁自动回写 IR 闭环重出图；
+     - **`scripts/check_capacity_gap.py`**（联动 `build_ydb.py` 自动导出 `*_rebar_manifest.json`）：按原图历史钢筋牌号强度严格折算 $\eta = \frac{f_{y,\text{orig}} A_{s,\text{orig}}}{f_{y,\text{calc}} A_{s,\text{calc}}}$，一键生成红/黄/绿改造加固配筋缺口热力图 DXF 与含补强 HRB400 面积的 MD/CSV 优先级清单；
+     - **`scripts/export_bom.py`**：基于 IR 几何与原牌号输出分层/全楼混凝土、扣洞砌体、现浇板净面积及分牌号分直径钢筋估算清册（MD / CSV / `render_dxf` `custom_tables` JSON）；
+     - **`scripts/import_legacy_dxf.py`**：从历史非标 DXF 逆向提取轴网、柱、梁骨架，输出通过 `ir_schema.json` 校验的标准 IR 草案。
+  4. **建立 `tests/` 自动化回归套件**：新增 `test_core_contracts.py`、`test_cad_pipeline.py`、`test_p2_modeling.py`、`test_phase_c_features.py` 共 21 项覆盖单元/多比例 15 项门禁/P2 三维建模/Phase C 闭环及零本地路径卫生门禁。
+- **影响**：全仓进入「SSOT 单源约束 + 7 秒全绿 CI 回归 + 从老图识图/叠图/裁决闭环/三维建模/加固配筋缺口热力图/BOM 算量/老 DXF 逆向全链路贯通」的工程化成熟形态。
+
+---
+
 <!-- 后续新增决策请复制以下模板：
 ## ADR-00X：<决策标题>
 - **日期**：YYYY-MM-DD

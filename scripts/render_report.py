@@ -20,6 +20,13 @@ import re
 from pathlib import Path
 
 
+def _md_cell(val) -> str:
+    """Escape pipe characters and newlines for safe GitHub-Flavored Markdown table cells."""
+    if val is None:
+        return ""
+    return str(val).replace("|", "\\|").replace("\r\n", "<br>").replace("\n", "<br>")
+
+
 def _fmt_rebar_cn(spec: str | None) -> str:
     if not spec:
         return "-"
@@ -215,11 +222,22 @@ def render_markdown(ir: dict) -> str:
         if x
     ]
 
+    has_legacy_conc_md = any(
+        ("#" in str(c.get("original_grade", "")) or "号" in str(c.get("original_grade", "")))
+        for c in mat.get("concrete", [])
+    )
     lines = [
         f"# {report_title}",
         "",
         f"> **鉴定对标分类**：{rcls} 类建筑（{meta.get('retrofit_basis_note', cls_desc)}）",
         f"> **原设计信息**：{' · '.join(meta_info_parts) if meta_info_parts else '未见完整图签/总说明（残缺图纸）'}",
+        "> **【工程保真与安全警示】**本报告及配套 CAD 图纸严格忠实于原设计材料与配筋：历史旧牌号（如 `HPB235` / `HRB335` / `200#` / `300#` 等）严禁误按现行等级直接复核承载力；缺失总说明或存疑项须结合现场检测推定强度核实。",
+    ]
+    if has_legacy_conc_md:
+        lines.append(
+            "> **【1989 年前旧标号换算硬警示】**本工程含早期旧标号：`200# ≈ C18`（严禁误作 C20）、`300# ≈ C28`（严禁误作 C30）；旧荷载换算 `1t ≈ 9.8kN`、`100kg/m² ≈ 0.98kN/m²`。"
+        )
+    lines += [
         "",
         "## 一、原设计结构概况与材料保真汇总",
         f"- **建筑规模**：{_format_scale_summary(meta)}",
@@ -235,7 +253,7 @@ def render_markdown(ir: dict) -> str:
     for c in mat.get("concrete", []):
         mat_row_count += 1
         lines.append(
-            f"| 混凝土 | {c.get('scope', '未注明')} | `{c.get('original_grade', '?')}` | 等效 `{c.get('equiv_current', '待核实')}` {c.get('notes', '')} |"
+            f"| 混凝土 | {_md_cell(c.get('scope', '未注明'))} | `{_md_cell(c.get('original_grade', '?'))}` | 等效 `{_md_cell(c.get('equiv_current', '待核实'))}` {_md_cell(c.get('notes', ''))} |"
         )
     for r in mat.get("rebar", []):
         mat_row_count += 1
@@ -246,13 +264,13 @@ def render_markdown(ir: dict) -> str:
             else ("已废止/淘汰，严禁误按新牌号复核" if r.get("deprecated") else "现行可用")
         )
         lines.append(
-            f"| 钢筋 | 符号 `{r.get('symbol_in_orig', '?')}` (`{r.get('tssd_code', '')}`) | **`{r.get('original_grade', 'UNKNOWN')}`**{fy_txt} | {warn_txt} |"
+            f"| 钢筋 | 符号 `{_md_cell(r.get('symbol_in_orig', '?'))}` (`{_md_cell(r.get('tssd_code', ''))}`) | **`{_md_cell(r.get('original_grade', 'UNKNOWN'))}`**{fy_txt} | {warn_txt} |"
         )
     for m in mat.get("masonry", []):
         mat_row_count += 1
         th_txt = f" ({m['thickness_mm']}mm)" if m.get("thickness_mm") else ""
         lines.append(
-            f"| 砌体 | {m.get('scope', '承重墙')} | `{m.get('brick', '?')}` + `{m.get('mortar', '?')}`{th_txt} | 保留原设计，加固前须现场检测实测强度 |"
+            f"| 砌体 | {_md_cell(m.get('scope', '承重墙'))} | `{_md_cell(m.get('brick', '?'))}` + `{_md_cell(m.get('mortar', '?'))}`{th_txt} | 保留原设计，加固前须现场检测实测强度 |"
         )
     if mat_row_count == 0:
         lines.append("| 待补 | 原设计总说明缺失 | `[缺总说明·待补]` | 请补充原总说明或通过现场检测推定材料强度 |")
@@ -271,7 +289,7 @@ def render_markdown(ir: dict) -> str:
             se_s = _safe_fmt_elev(st.get("struct_elev_m", st.get("elev_m")))
             sh_s = _safe_fmt_h(st.get("story_height_m"))
             lines.append(
-                f"| **{st.get('story', '')}** | `{ae_s}` | **`{se_s}`** | `{sh_s}` | `{st.get('wall_concrete', '-') or '-'}` | `{st.get('column_concrete', '-') or '-'}` | `{st.get('beam_slab_concrete', '-') or '-'}` | {st.get('drop_note', '-') or '-'} |"
+                f"| **{_md_cell(st.get('story', ''))}** | `{_md_cell(ae_s)}` | **`{_md_cell(se_s)}`** | `{_md_cell(sh_s)}` | `{_md_cell(st.get('wall_concrete', '-') or '-')}` | `{_md_cell(st.get('column_concrete', '-') or '-')}` | `{_md_cell(st.get('beam_slab_concrete', '-') or '-')}` | {_md_cell(st.get('drop_note', '-') or '-')} |"
             )
         for fn in story_tbl.get("footnotes") or []:
             lines.append(f"- {fn}")
@@ -286,7 +304,7 @@ def render_markdown(ir: dict) -> str:
         for item in code_items:
             lbl, _ = risk_badge(item.get("risk", "medium"))
             lines.append(
-                f"| **{item.get('topic', '')}** | {item.get('original', '')} | {item.get('current', '')} | {lbl} | {item.get('advice', '')} |"
+                f"| **{_md_cell(item.get('topic', ''))}** | {_md_cell(item.get('original', ''))} | {_md_cell(item.get('current', ''))} | {lbl} | {_md_cell(item.get('advice', ''))} |"
             )
     else:
         lines.append("- 本次交付未录入规范演进对比项（如属缺总说明残缺图或纯现状转绘模式，待补齐设计年代与参数后可追加）。")
@@ -330,7 +348,7 @@ def render_markdown(ir: dict) -> str:
         ]
         for mref in ir["missing_sheet_refs"]:
             lines.append(
-                f"| **`{mref.get('expected_sheet', '')}`** | {mref.get('found_on', '')} | `{mref.get('ref_label', '')}` | {mref.get('impact', '')} |"
+                f"| **`{_md_cell(mref.get('expected_sheet', ''))}`** | {_md_cell(mref.get('found_on', ''))} | `{_md_cell(mref.get('ref_label', ''))}` | {_md_cell(mref.get('impact', ''))} |"
             )
 
     slab_tbls = _collect_orig_slab_rebar_tables(ir)
@@ -378,7 +396,7 @@ def render_markdown(ir: dict) -> str:
             callouts = [_fmt_rebar_cn(rc.get("text")) for rc in det.get("rebar_callouts", []) if rc.get("text")]
             elevs = [str(el.get("text")) for el in det.get("elevations", []) if el.get("text")]
             summ = "；".join(callouts[:4] + ([f"标高:{'/'.join(elevs)}"] if elevs else [])) or "-"
-            lines.append(f"| `{did}` | {ttl}{sub} | `{sc_s}` | {summ} |")
+            lines.append(f"| `{_md_cell(did)}` | {_md_cell(ttl + sub)} | `{_md_cell(sc_s)}` | {_md_cell(summ)} |")
     return "\n".join(lines) + "\n"
 
 
@@ -459,19 +477,23 @@ def render_html(ir: dict, base_dir: Path) -> str:
             imgs_html += "</div>"
         det_a = d.get("arch_detail") or d.get("evidence_a") or ""
         det_b = d.get("struct_detail") or d.get("evidence_b") or ""
-        code_id = esc(str(d.get("code") or "DIFF"))
+        code_raw = str(d.get("code") or f"DIFF-{d_idx + 1}")
+        code_id = esc(code_raw)
         radio_name = f"diff_{d_idx}_{code_id}"
-        radios_html = (
-            f'<label><input type="radio" name="{radio_name}" value="arch"> 以建为准</label>'
-            f'<label><input type="radio" name="{radio_name}" value="struct"> 以结为准</label>'
-            f'<label><input type="radio" name="{radio_name}" value="field" checked> 现场实测核实</label>'
-            if has_arch
-            else f'<label><input type="radio" name="{radio_name}" value="plan"> 按平面为准</label>'
-            f'<label><input type="radio" name="{radio_name}" value="detail"> 按详图/表为准</label>'
-            f'<label><input type="radio" name="{radio_name}" value="field" checked> 现场实测核实</label>'
+        cur_dec = str(d.get("decision") or "field").lower()
+        cur_note = esc(str(d.get("decision_note") or ""))
+        if has_arch:
+            opts = [("arch", "以建为准"), ("struct", "以结为准"), ("field", "现场实测核实")]
+        else:
+            opts = [("plan", "按平面为准"), ("detail", "按详图/表为准"), ("field", "现场实测核实")]
+        if cur_dec not in {o[0] for o in opts}:
+            cur_dec = "field"
+        radios_html = "".join(
+            f'<label><input type="radio" name="{radio_name}" data-diff-idx="{d_idx}" data-diff-code="{code_id}" value="{val}"{" checked" if cur_dec == val else ""}> {txt}</label>'
+            for val, txt in opts
         )
         diff_cards.append(f"""
-        <div class="diff-card" style="border-left: 5px solid {col};">
+        <div class="diff-card" data-diff-card="{code_id}" style="border-left: 5px solid {col};">
           <div class="diff-header">
             <span class="pill" style="background:{col}">{lbl}</span>
             <strong>[{code_id}] {esc(str(d.get('summary', '')))}</strong>
@@ -485,15 +507,19 @@ def render_html(ir: dict, base_dir: Path) -> str:
             <div class="decision-bar">
               <span>设计师裁决：</span>
               {radios_html}
+              <input type="text" class="decision-note" data-diff-note-idx="{d_idx}" data-diff-note-code="{code_id}" value="{cur_note}" placeholder="备注/实测依据（可选）"/>
             </div>
           </div>
         </div>""")
 
     rev_list = ir.get("review_items", [])
     rev_items = "".join(
-        f"<li><strong>[{esc(str(r.get('code', 'REV')))}]</strong> ({esc(str(r.get('location_grid', '全局')))}) "
-        f"{esc(str(r.get('issue', '')))} — <em>{esc(str(r.get('resolved_value') or '已标入 CHECK_REVIEW 云线层'))}</em></li>"
-        for r in rev_list
+        f"<li class='rev-row'><strong>[{esc(str(r.get('code', f'REV-{r_idx + 1}')))}]</strong> "
+        f"({esc(str(r.get('location_grid', '全局')))}) {esc(str(r.get('issue', '')))} "
+        f"<span class='rev-edit'><input type='text' class='rev-input' data-rev-idx='{r_idx}' "
+        f"data-rev-code='{esc(str(r.get('code', f'REV-{r_idx + 1}')))}' "
+        f"value='{esc(str(r.get('resolved_value') or ''))}' placeholder='输入现场核实/拍板值（留空则保留 CHECK_REVIEW）'/></span></li>"
+        for r_idx, r in enumerate(rev_list)
     )
     if not rev_items:
         rev_items = "<li>当前无未决存疑项。</li>"
@@ -667,9 +693,19 @@ def render_html(ir: dict, base_dir: Path) -> str:
   .img-pair figure {{ margin:0; border:1px solid var(--border); border-radius:6px; overflow:hidden; background:#0f172a; }}
   .img-pair figcaption {{ background:#1e293b; color:#e2e8f0; font-size:12px; padding:6px 10px; }}
   .img-pair img {{ width:100%; display:block; max-height:420px; object-fit:contain; background:#fff; }}
-  .decision-bar {{ margin-top:12px; padding:10px 14px; background:#f8fafc; border-radius:6px; display:flex; gap:18px; align-items:center; font-size:13.5px; }}
+  .decision-bar {{ margin-top:12px; padding:10px 14px; background:#f8fafc; border-radius:6px; display:flex; flex-wrap:wrap; gap:14px; align-items:center; font-size:13.5px; }}
   .decision-bar label {{ cursor:pointer; }}
-  @media print {{ body {{ padding:0; background:#fff; }} section {{ box-shadow:none; break-inside:avoid; }} }}
+  .decision-note {{ flex:1; min-width:220px; padding:5px 9px; border:1px solid #cbd5e1; border-radius:5px; font-size:13px; }}
+  .rev-row {{ margin:8px 0; }}
+  .rev-edit {{ display:inline-block; margin-left:8px; }}
+  .rev-input {{ width:320px; max-width:90vw; padding:4px 8px; border:1px solid #cbd5e1; border-radius:5px; font-size:12.5px; }}
+  .export-toolbar {{ position:sticky; bottom:12px; z-index:99; background:#0f172a; color:#f8fafc; padding:12px 18px; border-radius:10px; display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; box-shadow:0 8px 24px rgba(15,23,42,.25); margin-top:20px; font-size:13px; }}
+  .export-toolbar button {{ border:none; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; font-size:13px; }}
+  .btn-primary {{ background:#2563eb; color:#fff; }}
+  .btn-primary:hover {{ background:#1d4ed8; }}
+  .btn-ghost {{ background:#334155; color:#e2e8f0; }}
+  .btn-ghost:hover {{ background:#475569; }}
+  @media print {{ body {{ padding:0; background:#fff; }} section {{ box-shadow:none; break-inside:avoid; }} .export-toolbar {{ display:none !important; }} }}
 </style>
 </head>
 <body>
@@ -713,7 +749,110 @@ def render_html(ir: dict, base_dir: Path) -> str:
   {missing_sec_html}
   {slab_tbl_sec_html}
   {details_sec_html}
+
+  <div class="export-toolbar" id="decisionToolbar">
+    <div>
+      <strong>裁决闭环工具栏</strong> · 勾选会自动暂存至本地浏览器；导出后运行 <code>python scripts/apply_decisions.py &lt;ir.json&gt; decisions.json --out &lt;ir_resolved.json&gt;</code> 回写 IR 重出图。
+      <span id="saveStatus" style="margin-left:10px;color:#86efac;"></span>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="btn-ghost" onclick="resetDecisions()">恢复默认</button>
+      <button type="button" class="btn-primary" onclick="exportDecisionsJson()">导出 decisions.json</button>
+    </div>
+  </div>
 </div>
+<script>
+(function() {{
+  const PROJECT_NAME = {json.dumps(proj_name, ensure_ascii=False)};
+  const STORAGE_KEY = "arch_scan_decisions_v1::" + PROJECT_NAME;
+
+  function collectState() {{
+    const diffs = [];
+    const seen = new Set();
+    document.querySelectorAll('input[type="radio"][data-diff-code]').forEach(r => {{
+      const key = r.dataset.diffIdx + "::" + r.dataset.diffCode;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const checked = document.querySelector('input[type="radio"][name="' + CSS.escape(r.name) + '"]:checked');
+      const noteEl = document.querySelector('input.decision-note[data-diff-note-idx="' + r.dataset.diffIdx + '"]');
+      diffs.push({{
+        index: Number(r.dataset.diffIdx),
+        code: r.dataset.diffCode,
+        decision: checked ? checked.value : "field",
+        note: noteEl ? noteEl.value.trim() : ""
+      }});
+    }});
+    const reviews = [];
+    document.querySelectorAll('input.rev-input[data-rev-code]').forEach(inp => {{
+      reviews.push({{
+        index: Number(inp.dataset.revIdx),
+        code: inp.dataset.revCode,
+        resolved_value: inp.value.trim()
+      }});
+    }});
+    return {{
+      schema_version: "1.0",
+      project_name: PROJECT_NAME,
+      exported_at: new Date().toISOString(),
+      diff_decisions: diffs,
+      review_resolutions: reviews
+    }};
+  }}
+
+  function saveLocal() {{
+    try {{
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(collectState()));
+      const el = document.getElementById("saveStatus");
+      if (el) el.textContent = "已自动暂存 (" + new Date().toLocaleTimeString() + ")";
+    }} catch (e) {{}}
+  }}
+
+  function restoreLocal() {{
+    try {{
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const st = JSON.parse(raw);
+      (st.diff_decisions || []).forEach(d => {{
+        const radio = document.querySelector('input[type="radio"][data-diff-idx="' + d.index + '"][value="' + d.decision + '"]');
+        if (radio) radio.checked = true;
+        const noteEl = document.querySelector('input.decision-note[data-diff-note-idx="' + d.index + '"]');
+        if (noteEl && typeof d.note === "string") noteEl.value = d.note;
+      }});
+      (st.review_resolutions || []).forEach(r => {{
+        const inp = document.querySelector('input.rev-input[data-rev-idx="' + r.index + '"]');
+        if (inp && typeof r.resolved_value === "string") inp.value = r.resolved_value;
+      }});
+    }} catch (e) {{}}
+  }}
+
+  window.exportDecisionsJson = function() {{
+    const data = collectState();
+    const blob = new Blob([JSON.stringify(data, null, 2)], {{ type: "application/json;charset=utf-8" }});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "decisions.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    saveLocal();
+  }};
+
+  window.resetDecisions = function() {{
+    try {{ localStorage.removeItem(STORAGE_KEY); }} catch (e) {{}}
+    location.reload();
+  }};
+
+  restoreLocal();
+  document.addEventListener("change", e => {{
+    if (e.target.matches('input[type="radio"][data-diff-code], input.decision-note, input.rev-input')) saveLocal();
+  }});
+  document.addEventListener("input", e => {{
+    if (e.target.matches('input.decision-note, input.rev-input')) saveLocal();
+  }});
+}})();
+</script>
 </body>
 </html>"""
 

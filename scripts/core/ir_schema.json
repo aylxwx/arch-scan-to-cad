@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aylxwx/arch-scan-to-cad/ir_schema.json",
+  "title": "Structural Semantic Intermediate Representation (IR) Schema v2.0",
+  "type": "object",
+  "required": ["project_meta", "floors"],
+  "properties": {
+    "project_meta": {
+      "type": "object",
+      "required": ["project_name"],
+      "properties": {
+        "project_name": { "type": "string", "minLength": 1 },
+        "input_mode": { "type": "string", "enum": ["full", "struct_only", "partial", "struct_partial", "arch_only"] },
+        "has_arch_drawings": { "type": "boolean" },
+        "text_size_mode": { "type": "string", "enum": ["adaptive", "fixed"] },
+        "fixed_text_height_mm": { "type": "number", "minimum": 1.0, "maximum": 6.0 }
+      }
+    },
+    "materials": {
+      "type": "object",
+      "properties": {
+        "missing_general_notes": { "type": "boolean" },
+        "concrete": { "type": "array", "items": { "type": "object" } },
+        "rebar": { "type": "array", "items": { "type": "object" } },
+        "masonry": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "story_table": {
+      "type": "object",
+      "properties": {
+        "stories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["story"]
+          }
+        }
+      }
+    },
+    "floors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["floor_id", "name", "grid"],
+        "properties": {
+          "floor_id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "floor_type": { "type": "string" },
+          "grid": {
+            "type": "object",
+            "required": ["x_axes", "y_axes"],
+            "properties": {
+              "x_axes": {
+                "type": "array",
+                "minItems": 2,
+                "items": {
+                  "type": "object",
+                  "required": ["label", "coord_mm"],
+                  "properties": {
+                    "label": { "type": ["string", "number"] },
+                    "coord_mm": { "type": "number" }
+                  }
+                }
+              },
+              "y_axes": {
+                "type": "array",
+                "minItems": 2,
+                "items": {
+                  "type": "object",
+                  "required": ["label", "coord_mm"],
+                  "properties": {
+                    "label": { "type": ["string", "number"] },
+                    "coord_mm": { "type": "number" }
+                  }
+                }
+              }
+            }
+          },
+          "columns": { "type": "array", "items": { "type": "object", "required": ["grid_pos", "section"] } },
+          "walls": { "type": "array", "items": { "type": "object", "required": ["start_grid", "end_grid"] } },
+          "beams": { "type": "array", "items": { "type": "object", "required": ["id", "centralized"] } },
+          "slabs": { "type": "array", "items": { "type": "object", "required": ["boundary_grids"] } }
+        }
+      }
+    },
+    "details": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "scale": { "type": "number", "minimum": 1, "maximum": 100 }
+        }
+      }
+    }
+  }
+}

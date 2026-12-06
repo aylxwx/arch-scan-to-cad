@@ -108,8 +108,8 @@ def parse_concrete_grade(
         return 30, "未检出明确混凝土标号，暂按默认 C30 占位（建模前请核实总说明）"
 
     s = str(raw_str).strip().upper()
-    # 检查 100# ~ 500# 历史标号
-    m_old = re.search(r"(\d{3})\s*#", s)
+    # 检查 100# ~ 500# 或 100号 ~ 500号 历史标号
+    m_old = re.search(r"(\d{3})\s*[#号]", s)
     if m_old:
         key = f"{m_old.group(1)}#"
         if key in OLD_CONCRETE_APPROX_MAP:
@@ -119,8 +119,8 @@ def parse_concrete_grade(
         nearest = min(STANDARD_CONCRETE_GRADES, key=lambda g: abs(g - val))
         return nearest, f"原图旧标号 {key} 按最近标准档 C{nearest} 近似入模"
 
-    # 检查 Cxx（含 ~C18 等非标等效值）
-    m_c = re.search(r"C\s*(\d{1,2})", s)
+    # 检查 Cxx（含 C100 及 ~C18 等非标等效值）
+    m_c = re.search(r"C\s*(\d{1,3})\b", s)
     if m_c:
         val = int(m_c.group(1))
         if val in STANDARD_CONCRETE_GRADES:
@@ -715,21 +715,16 @@ def build_normalized_model(
     default_conc_mpa, _ = parse_concrete_grade(raw_conc, cfg.get("concrete_override_mpa"))
     main_rebar_code, stirrup_rebar_code, _ = parse_rebar_grade_code(mats.get("rebar") or [])
 
-    # 砌体材料基准（若有砖墙）
+    # 砌体材料基准（支持 MU/M 与 75号砖 / 50号混合砂浆 / 75# / 50#）
+    from core.material_parser import parse_masonry_grades
     masonry_list = mats.get("masonry") or []
-    mortar_m10 = 50   # 默认 M5.0 -> 50
-    brick_mu10 = 100  # 默认 MU10 -> 100
     if masonry_list:
-        m_str = str(masonry_list[0].get("mortar", ""))
-        b_str = str(masonry_list[0].get("brick", ""))
-        mm_m = re.search(r"M\s*(\d+(?:\.\d+)?)|(\d+)\s*#", m_str, re.I)
-        if mm_m:
-            v_m = float(mm_m.group(1) or (float(mm_m.group(2)) / 10.0))
-            mortar_m10 = int(round(v_m * 10))
-        mm_b = re.search(r"MU\s*(\d+(?:\.\d+)?)|(\d+)\s*#", b_str, re.I)
-        if mm_b:
-            v_b = float(mm_b.group(1) or (float(mm_b.group(2)) / 10.0))
-            brick_mu10 = int(round(v_b * 10))
+        brick_mu10, mortar_m10 = parse_masonry_grades(
+            masonry_list[0].get("brick"),
+            masonry_list[0].get("mortar"),
+        )
+    else:
+        brick_mu10, mortar_m10 = 100, 50
 
     include_gz = bool(cfg.get("include_gz_columns", False))
     include_midstory_beams = bool(cfg.get("include_midstory_beams", False))
@@ -851,7 +846,7 @@ def build_normalized_model(
                 b = h = d
                 s_idx = get_col_sec(3, 6, d, 0.0, str(col.get("id", "")))
                 phys_cx, phys_cy = gx, gy
-                poly = Point(gx, gy).buffer(0.5 * d, resolution=24)
+                poly = Point(gx, gy).buffer(0.5 * d, quad_segs=24)
             else:
                 b = float(sec.get("b_mm", 500.0))
                 h = float(sec.get("h_mm", b))
@@ -948,6 +943,7 @@ def build_normalized_model(
                     x_e_axis = x_map[str(al["to"])]
                     if x_s_axis > x_e_axis:
                         x_s_axis, x_e_axis = x_e_axis, x_s_axis
+                        ext_s, ext_e = ext_e, ext_s
                     # 真实物理起止点（供布尔面积核验参考）
                     px0, py0 = x_s_axis - ext_s, y_axis_val + off
                     px1, py1 = x_e_axis + ext_e, y_axis_val + off
@@ -981,6 +977,7 @@ def build_normalized_model(
                     y_e_axis = y_map[str(al["to"])]
                     if y_s_axis > y_e_axis:
                         y_s_axis, y_e_axis = y_e_axis, y_s_axis
+                        ext_s, ext_e = ext_e, ext_s
                     px0, py0 = x_axis_val + off, y_s_axis - ext_s
                     px1, py1 = x_axis_val + off, y_e_axis + ext_e
                     ty0 = y_s_axis - ext_s if (ext_s > 260.0 or not any(math.hypot(c["anchor_xy"][0] - x_axis_val, c["anchor_xy"][1] - y_s_axis) <= 50.0 for c in raw_cols)) else y_s_axis
@@ -1221,10 +1218,10 @@ def build_normalized_model(
             # 若现浇板显式声明了 free_edges，在该无梁边界补一根 100×100 虚梁（Mat=10）保证闭合房间
             if sk == "cast_in_place" and sl.get("free_edges"):
                 # 对齐周边 200mm 内真实主次梁拓扑轴线坐标，使虚梁与两侧挑梁端点严丝合缝！
-                vx0 = min((x_v for x_v in x_map.values() if abs(x_v - sx0) <= 200.0), default=sx0)
-                vx1 = min((x_v for x_v in x_map.values() if abs(x_v - sx1) <= 200.0), default=sx1)
-                vy0 = min((y_v for y_v in y_map.values() if abs(y_v - sy0) <= 200.0), default=sy0)
-                vy1 = min((y_v for y_v in y_map.values() if abs(y_v - sy1) <= 200.0), default=sy1)
+                vx0 = min((x_v for x_v in x_map.values() if abs(x_v - sx0) <= 200.0), key=lambda v: abs(v - sx0), default=sx0)
+                vx1 = min((x_v for x_v in x_map.values() if abs(x_v - sx1) <= 200.0), key=lambda v: abs(v - sx1), default=sx1)
+                vy0 = min((y_v for y_v in y_map.values() if abs(y_v - sy0) <= 200.0), key=lambda v: abs(v - sy0), default=sy0)
+                vy1 = min((y_v for y_v in y_map.values() if abs(y_v - sy1) <= 200.0), key=lambda v: abs(v - sy1), default=sy1)
                 edge_map = {
                     "top": ((vx0, sy1), (vx1, sy1)),
                     "bottom": ((vx0, sy0), (vx1, sy0)),
@@ -1285,74 +1282,129 @@ def build_normalized_model(
                 if isinstance(g, LineString) and g.length >= 5.0:
                     raw_segs.append(g)
 
-        # 节点池（带 snap_tol 归并容差，优先锚定主轴线交点与柱锚点）
+        # 节点池（带 2D 空间网格哈希，O(1) 归并容差查询！）
         joints: list[dict[str, Any]] = []
+        jt_cell = max(snap_tol * 2.0, 50.0)
+        jt_buckets: dict[tuple[int, int], list[int]] = {}
 
         def find_or_add_joint(x: float, y: float, hdiff: int = 0) -> int:
-            for j in joints:
-                if math.hypot(j["x_mm"] - x, j["y_mm"] - y) <= snap_tol:
-                    return j["idx"]
+            cx_k, cy_k = int(math.floor(x / jt_cell)), int(math.floor(y / jt_cell))
+            for dx_k in (-1, 0, 1):
+                for dy_k in (-1, 0, 1):
+                    for j_idx in jt_buckets.get((cx_k + dx_k, cy_k + dy_k), ()):
+                        j = joints[j_idx]
+                        if math.hypot(j["x_mm"] - x, j["y_mm"] - y) <= snap_tol:
+                            return j_idx
             idx = len(joints)
+            rx, ry = round(float(x), 3), round(float(y), 3)
             joints.append({
                 "idx": idx,
-                "x_mm": round(float(x), 3),
-                "y_mm": round(float(y), 3),
+                "x_mm": rx,
+                "y_mm": ry,
                 "hdiff_mm": int(hdiff),
             })
+            jt_buckets.setdefault((cx_k, cy_k), []).append(idx)
             return idx
 
         # 先把所有柱的轴网锚点注册为精确节点，保证柱位坐标 0.000mm 不漂移
         for c in raw_cols:
             c["jt_idx"] = find_or_add_joint(c["anchor_xy"][0], c["anchor_xy"][1], 0)
 
-        # 注册主轴线（tblAxis）
+        # 注册主轴线（tblAxis）+ 建坐标索引（O(1) 匹配水平/竖向轴线！）
         axes: list[dict[str, Any]] = []
+        h_axes_by_y: dict[int, list[int]] = {}
+        v_axes_by_x: dict[int, list[int]] = {}
+        diag_axes: list[int] = []
+
+        def _index_axis(ax_rec: dict[str, Any]) -> None:
+            p1, p2 = ax_rec["p1"], ax_rec["p2"]
+            if abs(p2[1] - p1[1]) <= 1.0:
+                yk = int(round(0.5 * (p1[1] + p2[1]) / jt_cell))
+                h_axes_by_y.setdefault(yk, []).append(ax_rec["idx"])
+            elif abs(p2[0] - p1[0]) <= 1.0:
+                xk = int(round(0.5 * (p1[0] + p2[0]) / jt_cell))
+                v_axes_by_x.setdefault(xk, []).append(ax_rec["idx"])
+            else:
+                diag_axes.append(ax_rec["idx"])
+
         for ad in axis_defs:
             p0_c, p1_c = _canonical_pt_order(ad["p0"], ad["p1"])
             j1 = find_or_add_joint(p0_c[0], p0_c[1], 0)
             j2 = find_or_add_joint(p1_c[0], p1_c[1], 0)
             if j1 != j2:
-                axes.append({
+                ap1 = (joints[j1]["x_mm"], joints[j1]["y_mm"])
+                ap2 = (joints[j2]["x_mm"], joints[j2]["y_mm"])
+                ax_rec = {
                     "idx": len(axes),
                     "jt1_idx": j1,
                     "jt2_idx": j2,
                     "label": ad["label"],
-                    "line": LineString([(joints[j1]["x_mm"], joints[j1]["y_mm"]), (joints[j2]["x_mm"], joints[j2]["y_mm"])]),
-                })
+                    "p1": ap1,
+                    "p2": ap2,
+                    "line": LineString([ap1, ap2]),
+                }
+                axes.append(ax_rec)
+                _index_axis(ax_rec)
 
         # 注册打断后的全部网格段（tblGrid），若不属于已有主轴线则补建一条辅助轴线以满足 tblGrid.AxisID 外键
         grids: list[dict[str, Any]] = []
         grid_by_pair: dict[tuple[int, int], int] = {}
 
+        def _pt_seg_dist(px: float, py: float, a: tuple[float, float], b: tuple[float, float]) -> float:
+            dx_s, dy_s = b[0] - a[0], b[1] - a[1]
+            l2 = dx_s * dx_s + dy_s * dy_s
+            if l2 < 1e-6:
+                return math.hypot(px - a[0], py - a[1])
+            t = max(0.0, min(1.0, ((px - a[0]) * dx_s + (py - a[1]) * dy_s) / l2))
+            return math.hypot(px - (a[0] + t * dx_s), py - (a[1] + t * dy_s))
+
         def find_matching_axis(j1: int, j2: int) -> int:
             p1_xy = (joints[j1]["x_mm"], joints[j1]["y_mm"])
             p2_xy = (joints[j2]["x_mm"], joints[j2]["y_mm"])
-            seg = LineString([p1_xy, p2_xy])
-            for ax in axes:
-                if ax["line"].distance(Point(p1_xy)) <= snap_tol and ax["line"].distance(Point(p2_xy)) <= snap_tol:
-                    return ax["idx"]
-            # 新建辅助轴线（次梁/斜梁/自由边所在轴线）
+            cand_idxs: list[int] = []
+            if abs(p2_xy[1] - p1_xy[1]) <= 1.0:
+                yk = int(round(0.5 * (p1_xy[1] + p2_xy[1]) / jt_cell))
+                for dk in (-1, 0, 1):
+                    cand_idxs.extend(h_axes_by_y.get(yk + dk, ()))
+            elif abs(p2_xy[0] - p1_xy[0]) <= 1.0:
+                xk = int(round(0.5 * (p1_xy[0] + p2_xy[0]) / jt_cell))
+                for dk in (-1, 0, 1):
+                    cand_idxs.extend(v_axes_by_x.get(xk + dk, ()))
+            cand_idxs.extend(diag_axes)
+            for ax_i in cand_idxs:
+                ax = axes[ax_i]
+                if (_pt_seg_dist(p1_xy[0], p1_xy[1], ax["p1"], ax["p2"]) <= snap_tol
+                        and _pt_seg_dist(p2_xy[0], p2_xy[1], ax["p1"], ax["p2"]) <= snap_tol):
+                    return ax_i
             new_ax_idx = len(axes)
-            axes.append({
+            ax_rec = {
                 "idx": new_ax_idx,
                 "jt1_idx": j1,
                 "jt2_idx": j2,
                 "label": "",
-                "line": seg,
-            })
+                "p1": p1_xy,
+                "p2": p2_xy,
+                "line": LineString([p1_xy, p2_xy]),
+            }
+            axes.append(ax_rec)
+            _index_axis(ax_rec)
             return new_ax_idx
 
-        # 若有中间支承柱（如 KZ1a）锚点落在连续梁/墙线段内部但无正交梁相交，强制在该柱节点处切分线段以保证柱梁共节点连接
+        # 中间支承柱切分（带快速 bbox 过滤）
         split_segs: list[LineString] = []
         for seg in raw_segs:
+            sxmin, symin, sxmax, symax = seg.bounds
             seg_len = seg.length
             cuts: list[tuple[float, tuple[float, float]]] = []
             for c in raw_cols:
-                cpt = Point(c["anchor_xy"])
+                cx_a, cy_a = c["anchor_xy"]
+                if not (sxmin - snap_tol <= cx_a <= sxmax + snap_tol and symin - snap_tol <= cy_a <= symax + snap_tol):
+                    continue
+                cpt = Point(cx_a, cy_a)
                 if seg.distance(cpt) <= snap_tol:
                     proj_d = seg.project(cpt)
                     if snap_tol < proj_d < seg_len - snap_tol:
-                        cuts.append((proj_d, c["anchor_xy"]))
+                        cuts.append((proj_d, (cx_a, cy_a)))
             if not cuts:
                 split_segs.append(seg)
             else:
@@ -1419,18 +1471,29 @@ def build_normalized_model(
             })
 
         def match_grids_along_line(p0: tuple[float, float], p1: tuple[float, float]) -> list[dict[str, Any]]:
-            req_line = LineString([p0, p1])
             dx_r, dy_r = p1[0] - p0[0], p1[1] - p0[1]
             L_r = math.hypot(dx_r, dy_r)
             if L_r < 1e-3:
                 return []
             ux_r, uy_r = dx_r / L_r, dy_r / L_r
+            tol = snap_tol + 5.0
+            rx0, rx1 = min(p0[0], p1[0]) - tol, max(p0[0], p1[0]) + tol
+            ry0, ry1 = min(p0[1], p1[1]) - tol, max(p0[1], p1[1]) + tol
             matched = []
             for g in grids:
-                if req_line.distance(g["mid_pt"]) > snap_tol + 5.0:
+                gp1, gp2 = g["p1_xy"], g["p2_xy"]
+                mx = 0.5 * (gp1[0] + gp2[0])
+                my = 0.5 * (gp1[1] + gp2[1])
+                if not (rx0 <= mx <= rx1 and ry0 <= my <= ry1):
                     continue
-                gx = (g["p2_xy"][0] - g["p1_xy"][0]) / max(g["length_mm"], 1e-3)
-                gy = (g["p2_xy"][1] - g["p1_xy"][1]) / max(g["length_mm"], 1e-3)
+                if _pt_seg_dist(mx, my, p0, p1) > tol:
+                    continue
+                # Verify grid midpoint lies inside [0, L_r] projection (prevents neighbor-span overshoot)
+                proj_m = (mx - p0[0]) * ux_r + (my - p0[1]) * uy_r
+                if proj_m < -tol or proj_m > L_r + tol:
+                    continue
+                gx = (gp2[0] - gp1[0]) / max(g["length_mm"], 1e-3)
+                gy = (gp2[1] - gp1[1]) / max(g["length_mm"], 1e-3)
                 if abs(ux_r * gx + uy_r * gy) >= 0.985:
                     matched.append(g)
             return matched

@@ -35,13 +35,21 @@ from pathlib import Path
 
 import ezdxf
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from core.layer_standard import (
+    BEAM_GEOM_LAYERS,
+    BYLAYER_HATCH_LAYERS,
+    DEPRECATED_LAYERS,
+    EXPECTED_LINETYPE_LENGTHS,
+    OUTLINE_ONLY_LAYERS,
+    SLAB_TEXT_LAYERS,
+)
+
 BAD_SHX_RE = re.compile(r"[Φφ∮∅Øøϕ⌀①②③④⑤⑥⑦⑧⑨⑩→←↔≈≤≥·γ]")
 BAD_MULTIROW_RE = re.compile(r"(?:^|[\s;(+])\d+/\d+(?:/\d+)?%%13[0-3]\d+")
-DEPRECATED_LAYERS = {"BEAM_TEXT", "SLAB_TEXT", "PUB_TEXT", "PUB_DIM", "WALL_OPEN", "SLAB_EDGE", "SLAB_HATCH", "FND_STRIP", "FND_ISO", "FND_PILE", "FND_BEAM", "FND_TEXT"}
-OUTLINE_ONLY_LAYERS = {"COLU", "COLU_TH", "COLU_GZ", "WALL"}
-BYLAYER_HATCH_LAYERS = {"COLU_HATCH", "COLU_TH_HATCH", "WALL_HATCH", "FLOOR_HATCH", "FLOOR_HOLE_HATCH", "DETL_HATCH", "REIN"}
-BEAM_GEOM_LAYERS = {"BEAM", "BEAM_CON", "BEAM_SE", "BEAM_SE_CON"}
-SLAB_TEXT_LAYERS = {"SLAB_BOT_TEXT", "SLAB_TOP_TEXT", "SLAB_TOP_LEN", "SLAB_TAG", "FLOOR_TEXT"}
 
 
 def _visual_units(text: str) -> float:
@@ -116,8 +124,7 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
     metrics["ltscale"] = ltscale
     if abs(ltscale - exp_lt) > 1e-2:
         fail("BAD_LTSCALE", f"$LTSCALE={ltscale} != 预期 {exp_lt} (10*scale)", "在 create_base_doc 中设置 $LTSCALE = 10.0 * scale，并加载公司标准 DOTE/DASHED/DASH 线型。")
-    expected_lt_lens = {"DOTE": 2.42, "DASHED": 0.75, "DASH": 0.35}
-    for lt_req, exp_plen in expected_lt_lens.items():
+    for lt_req, exp_plen in EXPECTED_LINETYPE_LENGTHS.items():
         if lt_req not in doc.linetypes:
             fail("MISSING_LINETYPE", f"缺少公司标准线型 {lt_req}", "在 create_base_doc 中注册 COMPANY_LINETYPES (DOTE/DASHED/DASH)。")
         else:

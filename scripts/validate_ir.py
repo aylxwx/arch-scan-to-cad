@@ -19,9 +19,11 @@ import re
 import sys
 from pathlib import Path
 
-VALID_REBAR_GRADES = {"HPB235", "HRB335", "HPB300", "HRB400", "HRB400E", "HRB500", "CRB_OLD", "UNKNOWN"}
-DEPRECATED_REBAR_GRADES = {"HPB235", "HRB335", "CRB_OLD"}
-RAW_UNICODE_REBAR_RE = re.compile(r"[Φφ∮∅Øøϕ⌀]")
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from core.material_parser import DEPRECATED_REBAR_GRADES, RAW_UNICODE_REBAR_RE, VALID_REBAR_GRADES
 
 ERROR_FIX_HINTS: dict[str, str] = {
     "META_NO_NAME": "在 project_meta.project_name 中填入工程名称字符串。",
@@ -75,6 +77,19 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
         s = str(val)
         if RAW_UNICODE_REBAR_RE.search(s):
             add(errors, "REBAR_RAW_UNICODE", scope_str, f"配筋字符串含裸 Unicode 符号（AutoCAD SHX 将乱码为 '?'）: {s}")
+
+    # 0. Formal JSON Schema structural validation (activates jsonschema>=4.20 SSOT)
+    schema_path = SCRIPT_DIR / "core" / "ir_schema.json"
+    if schema_path.is_file():
+        try:
+            import jsonschema
+            schema_obj = json.loads(schema_path.read_text(encoding="utf-8"))
+            validator = jsonschema.Draft202012Validator(schema_obj)
+            for verr in sorted(validator.iter_errors(ir), key=lambda e: list(e.path))[:25]:
+                jpath = ".".join(str(p) for p in verr.path) or "root"
+                add(errors, "SCHEMA_VIOLATION", jpath, f"IR 结构不符合正式 JSON Schema: {verr.message}")
+        except ImportError:
+            pass
 
     # 1. Project meta & materials faithfulness
     meta = ir.get("project_meta", {})
@@ -271,12 +286,14 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
                 add(info, "BEAM_MISSING_DETAIL_TAGGED", f"{fid}/{bid}", f"已零编造显性标注缺页梁: {cent['missing_detail_ref']}")
             elif b < 120 or h < 200 or b > 1200 or h > 2500:
                 add(warnings, "BEAM_SECTION_ODD", f"{fid}/{bid}", f"梁截面 {b}x{h}mm 非常规，请核实")
-            st = cent.get("stirrup") or {}
-            if st:
+            st = cent.get("stirrup")
+            if isinstance(st, dict) and st:
                 if st.get("grade") not in VALID_REBAR_GRADES:
                     add(errors, "BEAM_BAD_REBAR", f"{fid}/{bid}", f"梁箍筋牌号无效: {st.get('grade')}")
-                if st.get("d") is None:
+                if st.get("d") is None and st.get("dia") is None:
                     add(errors, "BEAM_BAD_SECTION", f"{fid}/{bid}/stirrup", "梁箍筋对象缺少直径字段 d")
+            elif isinstance(st, str) and st:
+                _check_rebar_str(st, f"{fid}/{bid}/stirrup")
             for rkey in ("top_continuous", "bottom_continuous", "side_rebar"):
                 _check_rebar_str(cent.get(rkey), f"{fid}/{bid}/{rkey}")
             for sp in (bm.get("spans") or bm.get("in_situ_spans") or []):

@@ -3,11 +3,13 @@
 > 切换设备后，新会话先读本文件和 `docs/decisions.md`，即可恢复上下文。
 
 ## 当前状态
-- **当前阶段**：**Phase 4.2（`ADR-019` 第一性原理全仓审查与 Phase A 全部 28 项 P0 缺陷清零已完成并提交；即将一步到位启动 Phase B 架构收敛+自动化测试 + Phase C 高价值工程新功能！）**
-  - **Phase A（P0 全面止血）已验收**：覆盖 `render_dxf.py`、`audit_dxf.py`、`validate_ir.py`、`preprocess.py`、`render_report.py`、`model_core.py`、`build_ydb.py`、`validate_ydb.py`、`pkpm_agent_pack.py`、`yjk_api_driver.py` 及全部 Skill/文档契约同步；已通过合成对抗验证（`1:50/1:100/1:200`、`UNKNOWN`、圆柱 `diameter_mm`、`top_x`/`top_y`、混合墙、三引号防注入、PKPM AST 编译）及 `simple01`（12 根 `KZ1` 全保真 + 0 瞬移墙洞）、`simple04`（Kind 24/25 对齐 + GBK + 独立原始 IR 反演 PASS）、`simple05 v12`（27 图总装 15 项含门禁 15 实测 10,115 处 `BEAM_ADD` 0 探出 + 过滤 `COL_W`/`COL_E` 0 幽灵层）全绿回归。
+- **当前阶段**：**Phase 4.3（`ADR-019` Phase A 28 项 P0 缺陷清零 + `ADR-020` Phase B SSOT/30×提速/自动化测试 + Phase C 五大改造加固增值闭环工具已全部落地验收！）**
+  - **Phase A（P0 全面止血，已提交 `f52f842`）**：28 项 P0 缺陷全部清零并通过合成对抗及 `simple01`/`simple04`/`simple05 v12` 全绿回归。
+  - **Phase B（架构收敛 + 提速 + 测试）**：抽出 `scripts/core/`（`layer_standard.py`、`material_parser.py`、`geom_engine.py`、`ir_schema.json` Draft-2020-12 正式启用）；`model_core.py` 空间哈希提速 **30.6×**（`simple05 v12` 从 `98.27s → 3.21s`）；建立 `tests/` 自动化测试套件 **`pytest tests -v` 21/21 全绿 0 告警**。
+  - **Phase C（五大高价值闭环工具）**：`preprocess.py overlay` 2/3/4 点单应性叠图 QA + 4× 快速去阴影/反相晒蓝；`render_report.py` 交互导出 `decisions.json` + `apply_decisions.py` 回写闭环；`check_capacity_gap.py` 原图实配 vs 现行计算强度折算红/黄/绿配筋缺口热力图 DXF + `build_ydb.py` 自动导出 `*_rebar_manifest.json`；`export_bom.py` 全楼算量 BOM（`simple05` 实测 `39,088.5 m²` 板 / `14,262.2 m³` 砼 / `1,630.7 t` 钢，`<2s`）；`import_legacy_dxf.py` 老旧 DXF 逆向提取 IR 草案。
   - **上一阶段交付基线**：`outputs/simple05/simple05_FULL_EXACT_v12.dxf`（27 张完整结构图，含西/东区柱图完整 `COLU_DIM` 尺寸与 19 个原图实尺柱配筋大样）。
 - **最后更新**：2026-12-07
-- **当前目标**：完成 Phase A 备份与 Git 提交后，立即一步到位推进 Phase B（`scripts/core/` SSOT 共享内核 + 正式 `ir_schema.json` + 模块化重构 + `model_core` 性能压至 `<2s` + `tests/` pytest 自动化测试套件）与 Phase C（`preprocess.py overlay` 一键叠图、HTML 裁决导出回写 `apply_decisions.py`、加固配筋缺口热力图 `check_capacity_gap.py`、全楼算量 BOM 导出 `export_bom.py`）。
+- **当前目标**：完成 Phase B+C 备份与 Git 提交，提示用户 `git push` 同步跨设备仓库；后续进入 YJK/PKPM 真机导入与路线 2/3/4 实机联调。
 
 ---
 
@@ -141,3 +143,5 @@
 | 2026-12-03 | 完成 **`ADR-015` 改造加固/建模导图级 `v6` 升级**：全楼 10 层楼板拆解为 **`3,358` 个独立封闭板块**（`6,677` 根双向底筋 + `7,230` 根四向负筋，共享边严去重），升级 `render_dxf.py` 空间哈希 2D 避让与钢筋错轨避让，实测 `23/23` DXF（`75,268` 处文字）全绿通过且 **`TXT_OV=0`、`BAR_COL_OV=0`**，经验固化入 Skill |
 | 2026-12-04 | 固化楼板「完整绘图 vs 简化表示」用户双模式选项，并落地 **`ADR-016` 紧凑版设计院自下而上式「结构层高及混凝土强度等级表」（默认全图附带）**（`render_dxf.py` + `validate_ir.py` 标高-层高数学闭合门禁 + `render_report.py` 同步输出），交付 **`simple05` `v8`**（全 22/22 图附带紧凑层高表且 `23/23` DXF 全绿，同步捕出西区柱大样 `4570 vs 4550` 20mm 笔误 `S05-DIFF-04`） |
 | 2026-12-04 | 完成 **Phase 4.1（P2 三维结构建模 `ADR-017`）**：沉淀深度可行性调研报告、纳管 `yjk-database` 技能与 30KB 基准模板，交付共用内核 `model_core.py`、路线 1 `build_ydb.py` + `validate_ydb.py`、环境探测器 `probe_env.py`、路线 2/4 `yjk_api_driver.py`、路线 3 `pkpm_agent_pack.py` 与强制交互对齐技能 `arch-scan-to-model`，全仓 5 套真实案例 `.ydb` 反演校验 100% 零误差通过 |
+| 2026-12-06 | 完成 **转图 v9 终局体系（`ADR-018`）**：对齐公司标准 `图层线形.dxf`（`$LTSCALE=10*scale`、语义分离图层）、真实俯视梁边虚实投影、加粗梁内吊筋/附加箍筋、全图紧凑层高表、通用结构节点与柱配筋大样引擎及 15 项自动门禁 `audit_dxf.py`，交付 `simple05_FULL_EXACT_v12.dxf`（27 张完整结构图） |
+| 2026-12-07 | 完成 **第一性原理全仓深度审查与 Phase A/B/C 一步到位升级（`ADR-019` + `ADR-020`）**：清零全部 28 项 P0 工程/安全漏洞；抽出 `scripts/core/` SSOT 内核与正式 `ir_schema.json`；`model_core.py` 空间哈希提速 30.6×（`98.27s → 3.21s`）；交付五大 Phase C 闭环工具（`preprocess.py overlay`、`apply_decisions.py`、`check_capacity_gap.py` 红/黄/绿配筋缺口热力图、`export_bom.py`、`import_legacy_dxf.py`）并建成 `tests/` 自动化测试套件（`21/21` PASS · 0 告警） |

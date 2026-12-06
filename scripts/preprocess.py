@@ -12,16 +12,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import cv2
 import numpy as np
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 from PIL import Image, ImageDraw, ImageOps
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from core.geom_engine import OPENING_SLAB_KINDS, make_strip_polygon, resolve_circle_diameter, resolve_pt
 
 # Avoid PIL DecompressionBombWarning on legitimate A0 300-DPI blueprints (>100MP)
 Image.MAX_IMAGE_PIXELS = None
@@ -122,12 +129,27 @@ def render_page_native(
     return pil_img, meta
 
 
+def _estimate_illumination_bg(ch: np.ndarray, scale: float = 0.25) -> np.ndarray:
+    """Fast 4x downsampled Gaussian background estimation for shadow/illumination normalization."""
+    h, w = ch.shape[:2]
+    if min(h, w) >= 240:
+        sw, sh = max(32, int(round(w * scale))), max(32, int(round(h * scale)))
+        small = cv2.resize(ch, (sw, sh), interpolation=cv2.INTER_AREA)
+        k = max(21, (min(sh, sw) // 16) | 1)
+        k = min(k, 101)
+        bg_small = cv2.GaussianBlur(small, (k, k), 0)
+        return cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    k = max(21, (min(h, w) // 8) | 1)
+    return cv2.GaussianBlur(ch, (k, k), 0)
+
+
 def enhance_image(pil_img: Image.Image, mode: str) -> Image.Image:
     """
     Lightweight non-destructive OpenCV enhancement tailored for engineering scans:
-    - blueprint: extract R channel (blue ink darkest, yellow/brown paper brightest) + illumination norm + gentle CLAHE
-    - shadow: large-kernel illumination division to strip phone-photo shadows while keeping thin lines
-    - gray_gamma: gentle denoise + illumination division + gamma darkening for faded monochrome scans
+    - blueprint: extract R channel (blue ink darkest, yellow/brown paper brightest) + auto-detect inverted
+      cyanotype (white lines on dark blue background) + fast 4x illumination norm + gentle CLAHE
+    - shadow: fast 4x downsampled large-kernel illumination division + gentle CLAHE to strip phone shadows
+    - gray_gamma: fast illumination division + gamma darkening for faded monochrome scans
     """
     if mode == "none":
         return pil_img
@@ -135,12 +157,15 @@ def enhance_image(pil_img: Image.Image, mode: str) -> Image.Image:
     rgb = np.array(pil_img)
 
     if mode == "blueprint":
-        # Red channel maximizes contrast between blue diazo ink and yellowed paper
         red = rgb[:, :, 0]
-        k = max(51, (min(red.shape[:2]) // 40) | 1)
-        k = min(k, 151)
-        bg = cv2.GaussianBlur(red, (k, k), 0)
-        norm = np.clip(red.astype(np.float32) / np.maximum(bg.astype(np.float32), 1.0) * 245.0, 0, 255).astype(np.uint8)
+        blue = rgb[:, :, 2]
+        # Auto-detect traditional white-lines-on-dark-blue cyanotype blueprint
+        if float(np.median(red)) < 105.0 and float(np.mean(blue)) > float(np.mean(red)) + 18.0:
+            work = 255 - red
+        else:
+            work = red
+        bg = _estimate_illumination_bg(work)
+        norm = np.clip(work.astype(np.float32) / np.maximum(bg.astype(np.float32), 1.0) * 245.0, 0, 255).astype(np.uint8)
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         out = clahe.apply(norm)
         return Image.fromarray(out).convert("RGB")
@@ -148,19 +173,17 @@ def enhance_image(pil_img: Image.Image, mode: str) -> Image.Image:
     if mode == "shadow":
         lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
         l_ch, a_ch, b_ch = cv2.split(lab)
-        k = max(61, (min(l_ch.shape[:2]) // 35) | 1)
-        k = min(k, 161)
-        bg = cv2.GaussianBlur(l_ch, (k, k), 0)
+        bg = _estimate_illumination_bg(l_ch)
         l_norm = np.clip(l_ch.astype(np.float32) / np.maximum(bg.astype(np.float32), 1.0) * 238.0, 0, 255).astype(np.uint8)
-        merged = cv2.merge([l_norm, a_ch, b_ch])
+        clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+        l_enh = clahe.apply(l_norm)
+        merged = cv2.merge([l_enh, a_ch, b_ch])
         out = cv2.cvtColor(merged, cv2.COLOR_LAB2RGB)
         return Image.fromarray(out)
 
     if mode == "gray_gamma":
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        k = max(51, (min(gray.shape[:2]) // 40) | 1)
-        k = min(k, 151)
-        bg = cv2.GaussianBlur(gray, (k, k), 0)
+        bg = _estimate_illumination_bg(gray)
         norm = np.clip(gray.astype(np.float32) / np.maximum(bg.astype(np.float32), 1.0) * 245.0, 0, 255).astype(np.uint8)
         # Gamma > 1 darkens faint pencil/ink lines without hard binarization
         lut = np.array([min(255, int(((i / 255.0) ** 1.45) * 255.0)) for i in range(256)], dtype=np.uint8)
@@ -312,7 +335,7 @@ def cmd_axis_bands(args: argparse.Namespace) -> None:
         sub = img.crop((int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)))
         if args.enhance != "none":
             sub = enhance_image(sub, args.enhance)
-        # Long axis bands can be split in half horizontally if very wide (>4500px) so digits stay large
+        # Long axis bands can be split in half so digits stay large & legible
         if name in {"axis_top", "axis_bottom"} and sub.width > 4500:
             mid = sub.width // 2
             ov = int(sub.width * 0.08)
@@ -321,6 +344,14 @@ def cmd_axis_bands(args: argparse.Namespace) -> None:
             save_image(sub.crop((0, 0, mid + ov, sub.height)), p_l, max_dim=args.max_dim)
             save_image(sub.crop((mid - ov, 0, sub.width, sub.height)), p_r, max_dim=args.max_dim)
             print(f"[axis] {name} split -> {p_l}, {p_r}")
+        elif name in {"axis_left", "axis_right"} and sub.height > 4500:
+            mid = sub.height // 2
+            ov = int(sub.height * 0.08)
+            p_t = out_dir / f"{name}_top.jpg"
+            p_b = out_dir / f"{name}_bottom.jpg"
+            save_image(sub.crop((0, 0, sub.width, mid + ov)), p_t, max_dim=args.max_dim)
+            save_image(sub.crop((0, mid - ov, sub.width, sub.height)), p_b, max_dim=args.max_dim)
+            print(f"[axis] {name} split -> {p_t}, {p_b}")
         else:
             p = out_dir / f"{name}.jpg"
             save_image(sub, p, max_dim=args.max_dim)
@@ -386,6 +417,295 @@ def cmd_tiles(args: argparse.Namespace) -> None:
     print(f"[tile-map] -> {map_path}")
 
 
+def _fit_mm_to_px_matrix(src_mm: np.ndarray, dst_px: np.ndarray) -> tuple[np.ndarray, str, float]:
+    """
+    Compute 3x3 projective matrix mapping IR (x_mm, y_mm) -> scan image (u_px, v_px).
+    - >= 4 anchors: homography (handles smartphone perspective warp!)
+    - == 3 anchors: affine transform
+    - == 2 anchors: similarity transform (uniform scale + rotation + translation)
+    Returns (H_3x3, method_name, rms_px_error).
+    """
+    n = len(src_mm)
+    if n < 2:
+        raise ValueError("Overlay requires at least 2 anchor points.")
+
+    if n >= 4:
+        H, _ = cv2.findHomography(src_mm, dst_px, method=0)
+        if H is None:
+            raise ValueError("cv2.findHomography failed (anchors may be collinear).")
+        method = "homography"
+    elif n == 3:
+        M = cv2.getAffineTransform(src_mm.astype(np.float32), dst_px.astype(np.float32))
+        H = np.vstack([M, [0.0, 0.0, 1.0]])
+        method = "affine"
+    else:
+        # 2-point similarity (handles standard scanned plans with Y-axis flip!)
+        p0, p1 = src_mm[0], src_mm[1]
+        q0, q1 = dst_px[0], dst_px[1]
+        vx, vy = float(p1[0] - p0[0]), float(p1[1] - p0[1])
+        ux, uy = float(q1[0] - q0[0]), float(q1[1] - q0[1])
+        denom = vx * vx + vy * vy
+        if denom < 1e-6:
+            raise ValueError("Anchor points are identical in IR coordinates.")
+        # Since IR has Y-up and image has Y-down, fit reflected similarity: [u; v] = [[a, b], [b, -a]] [x; y] + [tx; ty]
+        #Wait: let's support general orientation by testing both direct and Y-flipped similarity?
+        # With 2 points, Y-flipped similarity is uniquely determined because CAD is Y-up and image is Y-down!
+        # Let x' = x, y' = -y so both frames are right-handed image-like:
+        p0_f = np.array([p0[0], -p0[1]], dtype=np.float64)
+        p1_f = np.array([p1[0], -p1[1]], dtype=np.float64)
+        dx_f, dy_f = p1_f[0] - p0_f[0], p1_f[1] - p0_f[1]
+        a = (dx_f * ux + dy_f * uy) / (dx_f * dx_f + dy_f * dy_f)
+        b = (dx_f * uy - dy_f * ux) / (dx_f * dx_f + dy_f * dy_f)
+        tx = q0[0] - (a * p0_f[0] - b * p0_f[1])
+        ty = q0[1] - (b * p0_f[0] + a * p0_f[1])
+        # Back to (x, y) where y' = -y:
+        H = np.array([[a, b, tx], [b, -a, ty], [0.0, 0.0, 1.0]], dtype=np.float64)
+        method = "similarity_yflip"
+
+    # Compute RMS reprojection error in pixels
+    pts_h = np.hstack([src_mm, np.ones((n, 1), dtype=np.float64)])
+    proj = (H @ pts_h.T).T
+    proj_xy = proj[:, :2] / proj[:, 2:3]
+    err = np.linalg.norm(proj_xy - dst_px, axis=1)
+    rms = float(np.sqrt(np.mean(err ** 2)))
+    return H, method, rms
+
+
+def _project_pts(H: np.ndarray, pts_mm: list[tuple[float, float]]) -> np.ndarray:
+    arr = np.asarray(pts_mm, dtype=np.float64).reshape(-1, 2)
+    pts_h = np.hstack([arr, np.ones((len(arr), 1), dtype=np.float64)])
+    proj = (H @ pts_h.T).T
+    w = np.where(np.abs(proj[:, 2:3]) < 1e-9, 1e-9, proj[:, 2:3])
+    return np.round(proj[:, :2] / w).astype(np.int32)
+
+
+def render_ir_overlay(
+    image_path: str | Path,
+    ir_data: dict[str, Any],
+    floor_id: str | None,
+    anchors: list[dict[str, Any]],
+    out_path: str | Path,
+    alpha: float = 0.50,
+    grid_crops_dir: str | Path | None = None,
+    max_dim: int | None = None,
+) -> dict[str, Any]:
+    """Project IR structural members (axes/columns/walls/beams/openings) onto original scan for instant visual QA."""
+    floors = ir_data.get("floors") or []
+    if not floors:
+        raise ValueError("IR has no floors.")
+    floor = next((f for f in floors if str(f.get("floor_id")) == str(floor_id)), None) if floor_id else floors[0]
+    if floor is None:
+        raise ValueError(f"Floor '{floor_id}' not found in IR (available: {[f.get('floor_id') for f in floors]}).")
+
+    grid = floor.get("grid") or {}
+    x_map = {str(a["label"]): float(a["coord_mm"]) for a in grid.get("x_axes", [])}
+    y_map = {str(a["label"]): float(a["coord_mm"]) for a in grid.get("y_axes", [])}
+
+    src_mm_list: list[list[float]] = []
+    dst_px_list: list[list[float]] = []
+    for anc in anchors:
+        if "mm" in anc:
+            mx, my = float(anc["mm"][0]), float(anc["mm"][1])
+        elif "grid" in anc:
+            g = anc["grid"]
+            if isinstance(g, (list, tuple)) and len(g) == 2:
+                mx, my = x_map[str(g[0])], y_map[str(g[1])]
+            elif isinstance(g, dict):
+                mx, my = resolve_pt(g, x_map, y_map)
+            else:
+                raise ValueError(f"Unsupported anchor grid format: {g}")
+        else:
+            raise ValueError(f"Anchor missing 'grid' or 'mm': {anc}")
+        px, py = float(anc["px"][0]), float(anc["px"][1])
+        src_mm_list.append([mx, my])
+        dst_px_list.append([px, py])
+
+    H, method, rms_px = _fit_mm_to_px_matrix(
+        np.asarray(src_mm_list, dtype=np.float64),
+        np.asarray(dst_px_list, dtype=np.float64),
+    )
+
+    pil_base = _open_image_rgb(image_path)
+    base_bgr = cv2.cvtColor(np.array(pil_base), cv2.COLOR_RGB2BGR)
+    overlay = base_bgr.copy()
+    h_img, w_img = base_bgr.shape[:2]
+    lw = max(2, int(round(max(w_img, h_img) / 1400.0)))
+
+    counts = {"axes": 0, "columns": 0, "walls": 0, "beams": 0, "openings": 0}
+
+    # 1. Grid axes (Cyan: BGR (255, 220, 0))
+    if x_map and y_map:
+        xs = list(x_map.values())
+        ys = list(y_map.values())
+        xmin, xmax = min(xs) - 1000.0, max(xs) + 1000.0
+        ymin, ymax = min(ys) - 1000.0, max(ys) + 1000.0
+        for lbl, xv in x_map.items():
+            pts = _project_pts(H, [(xv, ymin), (xv, ymax)])
+            cv2.line(overlay, tuple(pts[0]), tuple(pts[1]), (255, 220, 0), max(1, lw // 2), cv2.LINE_AA)
+            cv2.putText(overlay, str(lbl), tuple(pts[0]), cv2.FONT_HERSHEY_SIMPLEX, max(0.6, lw * 0.3), (255, 220, 0), lw, cv2.LINE_AA)
+            counts["axes"] += 1
+        for lbl, yv in y_map.items():
+            pts = _project_pts(H, [(xmin, yv), (xmax, yv)])
+            cv2.line(overlay, tuple(pts[0]), tuple(pts[1]), (255, 220, 0), max(1, lw // 2), cv2.LINE_AA)
+            cv2.putText(overlay, str(lbl), tuple(pts[0]), cv2.FONT_HERSHEY_SIMPLEX, max(0.6, lw * 0.3), (255, 220, 0), lw, cv2.LINE_AA)
+            counts["axes"] += 1
+
+    # 2. Beams (Lime green: BGR (60, 230, 60))
+    for bm in floor.get("beams", []):
+        cent = bm.get("centralized") or {}
+        b_mm = float(cent.get("b_mm") or bm.get("b_mm") or 250.0)
+        p0 = p1 = None
+        off = 0.0
+        if bm.get("start_grid") and bm.get("end_grid"):
+            p0 = resolve_pt(bm["start_grid"], x_map, y_map)
+            p1 = resolve_pt(bm["end_grid"], x_map, y_map)
+        elif bm.get("axis_line"):
+            al = bm["axis_line"]
+            off = float(al.get("offset_mm", 0.0))
+            ext_s = float(al.get("extend_start_mm", 0.0))
+            ext_e = float(al.get("extend_end_mm", 0.0))
+            if str(al["type"]) == "horizontal":
+                yv = y_map[str(al["axis"])]
+                xs_a, xe_a = x_map[str(al["from"])], x_map[str(al["to"])]
+                if xs_a > xe_a:
+                    xs_a, xe_a = xe_a, xs_a
+                    ext_s, ext_e = ext_e, ext_s
+                p0, p1 = (xs_a - ext_s, yv), (xe_a + ext_e, yv)
+            else:
+                xv = x_map[str(al["axis"])]
+                ys_a, ye_a = y_map[str(al["from"])], y_map[str(al["to"])]
+                if ys_a > ye_a:
+                    ys_a, ye_a = ye_a, ys_a
+                    ext_s, ext_e = ext_e, ext_s
+                p0, p1 = (xv, ys_a - ext_s), (xv, ye_a + ext_e)
+        if p0 and p1 and math.hypot(p1[0] - p0[0], p1[1] - p0[1]) >= 10.0:
+            poly = make_strip_polygon(p0, p1, b_mm, off)
+            pts = _project_pts(H, list(poly.exterior.coords)[:-1])
+            cv2.fillPoly(overlay, [pts], (60, 230, 60))
+            cv2.polylines(base_bgr, [pts], True, (20, 180, 20), lw, cv2.LINE_AA)
+            counts["beams"] += 1
+
+    # 3. Walls (Orange: BGR (0, 140, 255))
+    for wl in floor.get("walls", []):
+        p0 = resolve_pt(wl["start_grid"], x_map, y_map)
+        p1 = resolve_pt(wl["end_grid"], x_map, y_map)
+        if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 10.0:
+            continue
+        thick = float(wl.get("thickness_mm", 240.0))
+        off = float(wl.get("offset_mm", 0.0))
+        poly = make_strip_polygon(p0, p1, thick, off)
+        pts = _project_pts(H, list(poly.exterior.coords)[:-1])
+        cv2.fillPoly(overlay, [pts], (0, 140, 255))
+        cv2.polylines(base_bgr, [pts], True, (0, 110, 230), lw, cv2.LINE_AA)
+        counts["walls"] += 1
+
+    # 4. Columns (Magenta: BGR (230, 50, 230))
+    for col in floor.get("columns", []):
+        gref = col.get("grid_pos") or col.get("grid")
+        if not gref:
+            continue
+        gx, gy = resolve_pt(gref, x_map, y_map)
+        cx = gx + float(col.get("offset_x_mm", 0.0))
+        cy = gy + float(col.get("offset_y_mm", 0.0))
+        sec = col.get("section") if isinstance(col.get("section"), dict) else col
+        shape = str(sec.get("shape", col.get("shape", "rect"))).lower()
+        if shape in ("circle", "round", "circular"):
+            r = 0.5 * resolve_circle_diameter(sec)
+            ring = [(cx + r * math.cos(2 * math.pi * k / 20), cy + r * math.sin(2 * math.pi * k / 20)) for k in range(20)]
+        else:
+            bw = float(sec.get("b_mm", col.get("b_mm", 400.0)))
+            hh = float(sec.get("h_mm", col.get("h_mm", 400.0)))
+            ring = [
+                (cx - bw / 2, cy - hh / 2),
+                (cx + bw / 2, cy - hh / 2),
+                (cx + bw / 2, cy + hh / 2),
+                (cx - bw / 2, cy + hh / 2),
+            ]
+        pts = _project_pts(H, ring)
+        cv2.fillPoly(overlay, [pts], (230, 50, 230))
+        cv2.polylines(base_bgr, [pts], True, (180, 0, 180), lw, cv2.LINE_AA)
+        counts["columns"] += 1
+
+    # 5. Slab openings / stairs / escalators (Bright Red: BGR (30, 30, 240))
+    for sl in floor.get("slabs", []):
+        sk = str(sl.get("kind", "cast_in_place")).lower()
+        if sk not in OPENING_SLAB_KINDS:
+            continue
+        bg = sl.get("boundary_grids") or {}
+        if "x" not in bg or "y" not in bg:
+            continue
+        sx0 = x_map[str(bg["x"][0])] + float(bg.get("dx0_mm", 0.0))
+        sx1 = x_map[str(bg["x"][1])] + float(bg.get("dx1_mm", 0.0))
+        sy0 = y_map[str(bg["y"][0])] + float(bg.get("dy0_mm", 0.0))
+        sy1 = y_map[str(bg["y"][1])] + float(bg.get("dy1_mm", 0.0))
+        pts = _project_pts(H, [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)])
+        cv2.polylines(overlay, [pts], True, (30, 30, 240), lw + 1, cv2.LINE_AA)
+        cv2.line(overlay, tuple(pts[0]), tuple(pts[2]), (30, 30, 240), lw, cv2.LINE_AA)
+        cv2.line(overlay, tuple(pts[1]), tuple(pts[3]), (30, 30, 240), lw, cv2.LINE_AA)
+        counts["openings"] += 1
+
+    # Blend overlay & draw anchor registration crosses
+    blended = cv2.addWeighted(overlay, float(alpha), base_bgr, 1.0 - float(alpha), 0)
+    for pt_px in dst_px_list:
+        u, v = int(round(pt_px[0])), int(round(pt_px[1]))
+        cv2.drawMarker(blended, (u, v), (0, 255, 255), cv2.MARKER_TILTED_CROSS, max(16, lw * 8), lw + 1)
+
+    out_rgb = cv2.cvtColor(blended, cv2.COLOR_BGR2RGB)
+    out_pil = Image.fromarray(out_rgb)
+    out_p = Path(out_path)
+    saved_sz = save_image(out_pil, out_p, max_dim=max_dim)
+
+    crop_paths: list[str] = []
+    if grid_crops_dir:
+        cdir = Path(grid_crops_dir)
+        cdir.mkdir(parents=True, exist_ok=True)
+        cw, ch = out_pil.size
+        ov_x, ov_y = int(cw * 0.06), int(ch * 0.06)
+        quads = [
+            ("overlay_r1c1", (0, 0, cw // 2 + ov_x, ch // 2 + ov_y)),
+            ("overlay_r1c2", (cw // 2 - ov_x, 0, cw, ch // 2 + ov_y)),
+            ("overlay_r2c1", (0, ch // 2 - ov_y, cw // 2 + ov_x, ch)),
+            ("overlay_r2c2", (cw // 2 - ov_x, ch // 2 - ov_y, cw, ch)),
+        ]
+        for qname, qbox in quads:
+            qp = cdir / f"{qname}.jpg"
+            save_image(out_pil.crop(qbox), qp, max_dim=2200)
+            crop_paths.append(str(qp))
+
+    return {
+        "floor_id": floor.get("floor_id"),
+        "method": method,
+        "anchor_count": len(anchors),
+        "rms_px": round(rms_px, 2),
+        "counts": counts,
+        "saved_px": list(saved_sz),
+        "out_path": str(out_p),
+        "grid_crops": crop_paths,
+    }
+
+
+def cmd_overlay(args: argparse.Namespace) -> None:
+    ir_data = json.loads(Path(args.ir).read_text(encoding="utf-8"))
+    anc_arg = args.anchors.strip()
+    if Path(anc_arg).is_file():
+        anchors = json.loads(Path(anc_arg).read_text(encoding="utf-8"))
+    else:
+        anchors = json.loads(anc_arg)
+    if isinstance(anchors, dict) and "anchors" in anchors:
+        anchors = anchors["anchors"]
+    res = render_ir_overlay(
+        image_path=args.image,
+        ir_data=ir_data,
+        floor_id=args.floor,
+        anchors=anchors,
+        out_path=args.out,
+        alpha=args.alpha,
+        grid_crops_dir=args.grid_crops,
+        max_dim=args.max_dim,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="arch-scan-to-cad PDF/Image preprocessing tool")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -434,6 +754,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_tl.add_argument("--max-dim", type=int, default=2400)
     p_tl.add_argument("--enhance", choices=["none", "blueprint", "shadow", "gray_gamma"], default="none")
     p_tl.set_defaults(func=cmd_tiles)
+
+    p_ov = sub.add_parser("overlay", help="Project IR geometry onto original scan via 2/3/4-pt transform for QA")
+    p_ov.add_argument("--image", required=True, help="Original scanned/photographed blueprint image")
+    p_ov.add_argument("--ir", required=True, help="Structural semantic IR JSON file")
+    p_ov.add_argument("--floor", default=None, help="Target floor_id (defaults to first floor)")
+    p_ov.add_argument("--anchors", required=True, help="JSON file or inline JSON list of {grid:[x,y], px:[u,v]} anchors")
+    p_ov.add_argument("--out", required=True, help="Output overlay PNG/JPG path")
+    p_ov.add_argument("--alpha", type=float, default=0.50, help="Overlay opacity (0.0-1.0)")
+    p_ov.add_argument("--grid-crops", default=None, help="Optional directory to save 2x2 high-res quadrant crops")
+    p_ov.add_argument("--max-dim", type=int, default=3200, help="Optional max dimension for saved overlay image")
+    p_ov.set_defaults(func=cmd_overlay)
 
     return p
 

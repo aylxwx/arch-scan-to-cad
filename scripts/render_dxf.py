@@ -27,6 +27,7 @@ import argparse
 import json
 import math
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -36,116 +37,13 @@ from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box as sb
 from shapely.ops import polygonize, split as shapely_split, unary_union
 from shapely.prepared import prep
 
-REBAR_TSSD_MAP = {
-    "HPB235": "%%130",
-    "HRB335": "%%131",
-    "HPB300": "%%130",
-    "HRB400": "%%132",
-    "HRB400E": "%%132",
-    "HRB500": "%%133",
-    "CRB_OLD": "%%130",
-}
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-STANDARD_LAYERS = [
-    # --- Priority #1: Company Standard (图层线形.dxf) + Priority #2: TSSD Semantic Extensions ---
-    # 1. General / Title / Tables / Index / Frame
-    ("TITL", 7, "Continuous", 35, True),
-    ("CGB", 7, "Continuous", 18, True),
-    ("TAB", 83, "Continuous", 18, True),
-    ("TEXT", 7, "Continuous", 20, True),
-    ("INDX", 3, "Continuous", 18, True),
-    ("THIN", 3, "Continuous", 15, True),
-    ("THIC", 6, "Continuous", 50, True),
-    ("DIM", 3, "Continuous", 15, True),
-    ("PUB_TBOX", 7, "Continuous", 35, True),
-    # 2. Axis System (图层线形.dxf exact)
-    ("AXIS", 9, "DOTE", 15, True),
-    ("AXIS_NUM", 7, "Continuous", 18, True),
-    ("AXIS_TEXT", 7, "Continuous", 18, True),
-    ("AXIS_DIM", 3, "Continuous", 15, True),
-    # 3. Foundation System (图层线形.dxf exact)
-    ("BASE", 7, "Continuous", 35, True),
-    ("BASE_BEAM", 4, "DASHED", 30, True),
-    ("BASE_DIM", 3, "Continuous", 15, True),
-    ("BASE_TEXT", 7, "Continuous", 20, True),
-    ("CAP", 50, "Continuous", 35, True),
-    ("CAP_DIM", 3, "Continuous", 15, True),
-    ("CAP_TEXT", 7, "Continuous", 20, True),
-    ("PILE", 134, "Continuous", 25, True),
-    ("PILE_AXIS", 210, "DOTE", 15, True),
-    ("PILE_DIM", 3, "Continuous", 15, True),
-    ("FND_RAFT", 8, "DASH", 20, True),
-    # 4. Columns & Walls (Strict Outline vs Hatch Separation per 图层线形.dxf & TSSD)
-    ("COLU", 7, "Continuous", 40, True),
-    ("COLU_HATCH", 253, "Continuous", 13, True),
-    ("COLU_DIM", 3, "Continuous", 15, True),
-    ("COLU_TEXT", 7, "Continuous", 20, True),
-    ("COLU_TH", 7, "Continuous", 40, True),
-    ("COLU_TH_HATCH", 253, "Continuous", 13, True),
-    ("COLU_TH_NUM", 7, "Continuous", 20, True),
-    ("COLU_TH_TEXT", 7, "Continuous", 20, True),
-    ("COLU_GZ", 6, "Continuous", 35, True),
-    ("WALL", 2, "Continuous", 40, True),
-    ("WALL_HATCH", 253, "Continuous", 13, True),
-    ("WALL_DIM", 3, "Continuous", 15, True),
-    ("WALL_TEXT", 7, "Continuous", 20, True),
-    ("WALL_HOLE", 7, "Continuous", 18, True),
-    ("WALL_HOLE_DIM", 70, "Continuous", 15, True),
-    ("WALL_HOLE_TEXT", 4, "Continuous", 18, True),
-    ("WALL_BEAM", 6, "Continuous", 30, True),
-    ("WALL_BEAM_DIM", 3, "Continuous", 15, True),
-    ("WALL_BEAM_TEXT", 7, "Continuous", 20, True),
-    ("WALL_PART", 8, "DASH", 15, True),
-    # 5. Beams (Unified Formwork Solid/Dashed + Semantic Text Separation)
-    ("BEAM", 4, "DASHED", 30, True),             # General interior frame/main beam (DASHED)
-    ("BEAM_CON", 4, "Continuous", 35, True),     # Edge / opening-edge frame/main beam (SOLID)
-    ("BEAM_SE", 144, "DASHED", 25, True),        # General interior secondary beam (DASHED)
-    ("BEAM_SE_CON", 144, "Continuous", 30, True),# Edge / opening-edge secondary beam (SOLID)
-    ("BEAM_DIM", 3, "Continuous", 15, True),
-    ("BEAM_QL", 140, "DOTE", 20, True),
-    ("BEAM_CONC_TEXT", 3, "Continuous", 20, True),   # Beam centralized annotation + leader + duplicate tag
-    ("BEAM_INSITU_TEXT", 2, "Continuous", 20, True), # Beam in-situ support/mid-span rebar & overrides
-    ("BEAM_ADD", 1, "Continuous", 30, True),         # Thickened in-beam additional stirrups & hangers
-    ("BEAM_ADD_TEXT", 1, "Continuous", 20, True),    # Hanger / additional stirrup spec text
-    # 6. Slabs & Openings (Semantic Text Separation + Enhanced Opening Layers)
-    ("FLOOR", 7, "Continuous", 30, True),            # Cantilever/free/drop slab edges & stair flights
-    ("FLOOR_DIM", 80, "Continuous", 15, True),       # Cantilever overhang / slab local dims
-    ("FLOOR_HATCH", 253, "Continuous", 13, True),    # Dropped/wet slab DOTS hatch
-    ("FLOOR_HOLE", 7, "Continuous", 30, True),       # Closed opening boundary + X/diagonal/escalator symbols
-    ("FLOOR_HOLE_HATCH", 253, "Continuous", 13, True), # Opening corner triangle hatch
-    ("FLOOR_HOLE_DIM", 110, "Continuous", 15, True), # Opening width/length dims
-    ("FLOOR_TEXT", 7, "Continuous", 20, True),       # h=xxx, elevation offset, opening/stair/escalator names
-    ("SLAB_TAG", 4, "Continuous", 20, True),         # Simplified-mode slab panel tags (LB1/B1)
-    ("SLAB_REIN_BOT", 6, "Continuous", 50, True),    # Bottom rebar 50mm bold PL + 45-deg hooks
-    ("SLAB_REIN_TOP", 1, "Continuous", 50, True),    # Top negative / cross-slab rebar 50mm bold PL + 90-deg hooks
-    ("SLAB_BOT_TEXT", 6, "Continuous", 20, True),    # Bottom rebar spec text ONLY
-    ("SLAB_TOP_TEXT", 3, "Continuous", 20, True),    # Top / support negative rebar spec text ONLY
-    ("SLAB_TOP_LEN", 2, "Continuous", 18, True),     # Negative bar extension length numbers ONLY
-    ("SLAB_YKB", 150, "Continuous", 20, True),       # Precast hollow-core plank symbol & text
-    # 7. Structural Node Details (大样图, 图层线形.dxf exact)
-    ("DETL", 7, "Continuous", 30, True),             # Detail concrete/section outlines & break lines
-    ("DETL_AXIS", 200, "DOTE", 15, True),            # Detail positioning axis lines
-    ("DETL_HATCH", 253, "Continuous", 13, True),     # Detail section hatch
-    ("REIN", 1, "Continuous", 40, True),             # Detail bold rebar polylines & filled cross-section dots
-    ("DETL_DIM", 3, "Continuous", 15, True),         # Detail linear dimensions
-    ("DETL_TEXT", 7, "Continuous", 20, True),        # Detail callouts, leaders, elevation flags, titles
-    # 8. Non-Printing Audit / Review Layers
-    ("CHECK_REVIEW", 1, "Continuous", 35, False),
-    ("CHECK_ARCH_DIFF", 30, "Continuous", 35, False),
-    ("CHECK_ORIG_TAG", 9, "Continuous", 13, False),
-    ("REF_UNDERLAY", 8, "Continuous", 13, False),
-]
-
-# Custom linetype patterns extracted verbatim from company standard 图层线形.dxf
-# Paired with $LTSCALE = 10.0 * scale (1000.0 at 1:100):
-#   DOTE   -> 2000mm dash, 200mm gap, 20mm dot, 200mm gap
-#   DASHED -> 500mm dash, 250mm gap
-#   DASH   -> 250mm dash, 100mm gap
-COMPANY_LINETYPES = [
-    ("DOTE", "TSSD Axis Centerline ____ . ____", [2.42, 2.0, -0.2, 0.02, -0.2]),
-    ("DASHED", "TSSD Standard Beam Dashed __ __ __", [0.75, 0.5, -0.25]),
-    ("DASH", "TSSD Fine Dashed _ _ _", [0.35, 0.25, -0.1]),
-]
+from core.layer_standard import COMPANY_LINETYPES, STANDARD_LAYERS
+from core.material_parser import REBAR_TSSD_MAP
+from core.geom_engine import consistent_offset_normal as _consistent_offset_normal, make_strip_polygon, resolve_pt
 
 
 def fmt_rebar(expr: str | None) -> str:
@@ -473,42 +371,7 @@ def draw_shapely_geometry(
                     hatch.paths.add_polyline_path(int_pts, is_closed=True)
 
 
-def _consistent_offset_normal(dx: float, dy: float) -> tuple[float, float]:
-    """Continuous unit offset normal matching +Y for near-horizontal & +X for near-vertical (zero 180-deg flip)."""
-    L = math.hypot(dx, dy)
-    if L < 1e-6:
-        return (0.0, 1.0)
-    nx, ny = -dy / L, dx / L
-    if abs(dx) >= abs(dy):
-        return (nx, ny) if ny >= 0.0 else (-nx, -ny)
-    return (nx, ny) if nx >= 0.0 else (-nx, -ny)
-
-
-def make_strip_polygon(p0: tuple[float, float], p1: tuple[float, float], width: float, offset: float = 0.0) -> Polygon | None:
-    """Create an exact closed rectangular polygon for a wall/beam segment with continuous perpendicular offset."""
-    x0, y0 = p0
-    x1, y1 = p1
-    dx, dy = x1 - x0, y1 - y0
-    L = math.hypot(dx, dy)
-    if L < 1.0:
-        return None
-    nx, ny = -dy / L, dx / L
-    sx, sy = _consistent_offset_normal(dx, dy)
-    c0x, c0y = x0 + sx * offset, y0 + sy * offset
-    c1x, c1y = x1 + sx * offset, y1 + sy * offset
-    half = width / 2.0
-    return Polygon([
-        (c0x - nx * half, c0y - ny * half),
-        (c1x - nx * half, c1y - ny * half),
-        (c1x + nx * half, c1y + ny * half),
-        (c0x + nx * half, c0y + ny * half),
-    ])
-
-
-def resolve_pt(pt: dict, x_map: dict[str, float], y_map: dict[str, float], ox: float, oy: float) -> tuple[float, float]:
-    x = ox + x_map[str(pt["x"])] + float(pt.get("dx_mm", 0.0))
-    y = oy + y_map[str(pt["y"])] + float(pt.get("dy_mm", 0.0))
-    return x, y
+    # Geometry helpers imported from core.geom_engine (SSOT)
 
 
 class PlacementManager:
@@ -800,7 +663,7 @@ def build_and_draw_structural_geometry(
         sec = col["section"]
         if sec.get("shape") == "circle":
             diam = float(sec.get("diameter_mm", sec.get("d_mm", sec.get("b_mm", 500.0))))
-            poly = Point(cx, cy).buffer(0.5 * diam, resolution=12)
+            poly = Point(cx, cy).buffer(0.5 * diam, quad_segs=12)
         elif sec.get("polygon_rel"):
             pts_rel = [(cx + float(dx), cy + float(dy)) for dx, dy in sec["polygon_rel"]]
             poly = Polygon(pts_rel).buffer(0)
@@ -964,36 +827,50 @@ def build_and_draw_structural_geometry(
             pm.add_segment_boxes((bi["x0"], bi["y0"]), (bi["x1"], bi["y1"]), bi["b"])
         beam_geoms_meta.append((bi["bm"], bi["x0"], bi["y0"], bi["x1"], bi["y1"], bi["b"], bi["orient"]))
 
+    # Fast O(N) spatial-hashed 2-beam L-corner miter closure (replaces O(N^3) triple loop!)
+    col_buf_prep = prep(all_col_union.buffer(5.0)) if not all_col_union.is_empty else None
+    ep_buckets: dict[tuple[int, int], list[tuple[int, tuple[float, float]]]] = {}
+    for idx_b, bi in enumerate(raw_beams):
+        bi["poly_buf"] = bi["poly"].buffer(5.0) if bi.get("poly") is not None else None
+        for pt_e in ((bi["x0"], bi["y0"]), (bi["x1"], bi["y1"])):
+            bk = (int(round(pt_e[0] / 10.0)), int(round(pt_e[1] / 10.0)))
+            ep_buckets.setdefault(bk, []).append((idx_b, pt_e))
+
     l_corner_segs: list[tuple[tuple[float, float], tuple[float, float], float]] = []
-    n_rb = len(raw_beams)
-    for i in range(n_rb):
-        bi = raw_beams[i]
-        for j in range(i + 1, n_rb):
-            bj = raw_beams[j]
-            pts_i = [(bi["x0"], bi["y0"]), (bi["x1"], bi["y1"])]
-            pts_j = [(bj["x0"], bj["y0"]), (bj["x1"], bj["y1"])]
-            hit_pt = None
-            for pxi, pyi in pts_i:
-                for pxj, pyj in pts_j:
-                    if math.hypot(pxi - pxj, pyi - pyj) <= 5.0:
-                        hit_pt = (0.5 * (pxi + pxj), 0.5 * (pyi + pyj))
-                        break
-                if hit_pt is not None:
-                    break
-            if hit_pt is None:
-                continue
-            pt_obj = Point(hit_pt)
-            if not all_col_union.is_empty and pt_obj.within(all_col_union.buffer(5.0)):
-                continue
-            # Only fill L-corners where no third beam passes through this vertex
-            third_passes = any(
-                k != i and k != j and pt_obj.distance(raw_beams[k]["cline"]) <= 5.0
-                for k in range(n_rb)
-            )
-            if third_passes:
-                continue
-            l_corner_segs.append(((bi["x0"], bi["y0"]), (bi["x1"], bi["y1"]), bi["b"]))
-            l_corner_segs.append(((bj["x0"], bj["y0"]), (bj["x1"], bj["y1"]), bj["b"]))
+    seen_pairs: set[tuple[int, int]] = set()
+    for (bx_k, by_k), items in ep_buckets.items():
+        nearby: list[tuple[int, tuple[float, float]]] = []
+        for dx_k in (-1, 0, 1):
+            for dy_k in (-1, 0, 1):
+                nearby.extend(ep_buckets.get((bx_k + dx_k, by_k + dy_k), ()))
+        for idx_a, (i, pi) in enumerate(items):
+            for j, pj in nearby:
+                if j <= i:
+                    continue
+                pair = (i, j)
+                if pair in seen_pairs or math.hypot(pi[0] - pj[0], pi[1] - pj[1]) > 5.0:
+                    continue
+                hit_pt = (0.5 * (pi[0] + pj[0]), 0.5 * (pi[1] + pj[1]))
+                pt_obj = Point(hit_pt)
+                if col_buf_prep is not None and col_buf_prep.contains(pt_obj):
+                    continue
+                # Fast bbox prefilter before distance check for any 3rd beam passing through vertex
+                hx, hy = hit_pt
+                third_passes = False
+                for k, bk_bm in enumerate(raw_beams):
+                    if k == i or k == j:
+                        continue
+                    if (min(bk_bm["x0"], bk_bm["x1"]) - 10.0 <= hx <= max(bk_bm["x0"], bk_bm["x1"]) + 10.0
+                            and min(bk_bm["y0"], bk_bm["y1"]) - 10.0 <= hy <= max(bk_bm["y0"], bk_bm["y1"]) + 10.0):
+                        if pt_obj.distance(bk_bm["cline"]) <= 5.0:
+                            third_passes = True
+                            break
+                if third_passes:
+                    continue
+                seen_pairs.add(pair)
+                bi, bj = raw_beams[i], raw_beams[j]
+                l_corner_segs.append(((bi["x0"], bi["y0"]), (bi["x1"], bi["y1"]), bi["b"]))
+                l_corner_segs.append(((bj["x0"], bj["y0"]), (bj["x1"], bj["y1"]), bj["b"]))
     if l_corner_segs:
         beam_polys.extend(_compute_miter_polys(l_corner_segs))
 
@@ -1241,7 +1118,8 @@ def build_and_draw_structural_geometry(
                 continue
             bx0, by0, bx1, by1 = bp.bounds
             if bx0 - 5.0 <= probe_in.x <= bx1 + 5.0 and by0 - 5.0 <= probe_in.y <= by1 + 5.0:
-                if bp.buffer(5.0).contains(probe_in):
+                bp_buf = bi.get("poly_buf") or bp.buffer(5.0)
+                if bp_buf.contains(probe_in):
                     # Prefer beam whose direction is roughly parallel to seg (not a crossing beam!)
                     bdx, bdy = bi["x1"] - bi["x0"], bi["y1"] - bi["y0"]
                     bL = max(bi["L"], 1.0)
@@ -4461,29 +4339,27 @@ def _filter_floors_and_elements(
     return plan_jobs, include_details
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Render structural IR JSON to Company/TSSD/YJK compatible DXF (v9)")
-    parser.add_argument("ir_json", help="Input validated IR JSON path")
-    parser.add_argument("--out", required=True, help="Output combined DXF path")
-    parser.add_argument("--scale", type=float, default=100.0)
-    parser.add_argument("--split-sheets", action="store_true")
-    parser.add_argument("--preview-dir", help="Optional directory to export offline self-check PNG previews")
-    parser.add_argument("--preview-dpi", type=int, default=160, help="Preview PNG DPI (default 160)")
-    parser.add_argument("--scope", choices=["all", "upper", "floors"], default="all", help="Conversion location scope: all / upper / floors")
-    parser.add_argument("--floors", help="Floor IDs (comma-separated) or elevation range 'elev:min~max' when --scope floors")
-    parser.add_argument("--elements", help="Comma-separated element types: foundation,column,beam,slab,detail")
-    parser.add_argument("--text-size-mode", choices=["adaptive", "fixed"], help="Override IR text sizing mode: adaptive (default) vs fixed")
-    parser.add_argument("--text-height-mm", type=float, help="Fixed paper text height in mm when --text-size-mode fixed (e.g. 2.5)")
-    args = parser.parse_args()
+def render_ir_to_dxf(
+    ir: dict,
+    out_path: str | Path,
+    scale: float = 100.0,
+    scope: str = "all",
+    floors: str | None = None,
+    elements: str | None = None,
+    text_size_mode: str | None = None,
+    text_height_mm: float | None = None,
+    split_sheets: bool = False,
+    preview_dir: str | Path | None = None,
+    preview_dpi: int = 160,
+) -> Path:
+    """Programmatic entry point to render a structural IR dict into a Company/TSSD/YJK DXF."""
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    text_cfg = resolve_text_config(ir, cli_mode=text_size_mode, cli_height_mm=text_height_mm)
+    plan_jobs, include_details = _filter_floors_and_elements(ir, scope=scope, floors_arg=floors, elements_arg=elements)
 
-    ir = json.loads(Path(args.ir_json).read_text(encoding="utf-8"))
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    text_cfg = resolve_text_config(ir, cli_mode=args.text_size_mode, cli_height_mm=args.text_height_mm)
-    plan_jobs, include_details = _filter_floors_and_elements(ir, scope=args.scope, floors_arg=args.floors, elements_arg=args.elements)
-
-    doc = create_base_doc(scale=args.scale)
-    sheet_gap = 15000.0 * (args.scale / 100.0)
+    doc = create_base_doc(scale=scale)
+    sheet_gap = 15000.0 * (scale / 100.0)
     cur_y = 0.0
     for fl, modes in plan_jobs:
         min_x_fl = min(float(a["coord_mm"]) for a in fl["grid"]["x_axes"])
@@ -4493,12 +4369,11 @@ def main() -> None:
         row_max_h = 0.0
         for mode in modes:
             ox_fl = cur_x - min_x_fl
-            fw, fh = render_floor_sheet(doc, ir, fl, mode, ox=ox_fl, oy=oy_fl, scale=args.scale, text_cfg=text_cfg)
+            fw, fh = render_floor_sheet(doc, ir, fl, mode, ox=ox_fl, oy=oy_fl, scale=scale, text_cfg=text_cfg)
             cur_x += fw + sheet_gap
             row_max_h = max(row_max_h, fh)
         cur_y += row_max_h + sheet_gap
 
-    # Group details into sheets (by optional sheet_group & configurable max_per_sheet, default 6, up to 12 for compact column sections)
     detail_groups: list[tuple[str, str, list[dict]]] = []
     if include_details:
         by_grp: dict[str, list[dict]] = {}
@@ -4521,39 +4396,71 @@ def main() -> None:
         row_max_h = 0.0
         for gi, (gid, stitle, chunk) in enumerate(detail_groups, 1):
             sno = str(chunk[0].get("sheet_no") or f"结施-大样{gi}")
-            fw, fh = render_details_sheet(doc, ir, chunk, ox=cur_x, oy=cur_y, scale=args.scale, sheet_title=stitle, sheet_no=sno, text_cfg=text_cfg)
+            fw, fh = render_details_sheet(doc, ir, chunk, ox=cur_x, oy=cur_y, scale=scale, sheet_title=stitle, sheet_no=sno, text_cfg=text_cfg)
             cur_x += fw + sheet_gap
             row_max_h = max(row_max_h, fh)
         cur_y += row_max_h + sheet_gap
 
-    doc.saveas(str(out_path))
-    print(f"[dxf-combined] -> {out_path}")
+    doc.saveas(str(out_p))
+    print(f"[dxf-combined] -> {out_p}")
 
     single_files: list[Path] = []
-    if args.split_sheets or args.preview_dir:
-        split_dir = out_path.parent / "sheets"
+    if split_sheets or preview_dir:
+        split_dir = out_p.parent / "sheets"
         split_dir.mkdir(parents=True, exist_ok=True)
         for fl, modes in plan_jobs:
             for mode in modes:
-                sdoc = create_base_doc(scale=args.scale)
-                render_floor_sheet(sdoc, ir, fl, mode, ox=0.0, oy=0.0, scale=args.scale, text_cfg=text_cfg)
-                sp = split_dir / f"{out_path.stem}_{fl['floor_id']}_{mode}.dxf"
+                sdoc = create_base_doc(scale=scale)
+                render_floor_sheet(sdoc, ir, fl, mode, ox=0.0, oy=0.0, scale=scale, text_cfg=text_cfg)
+                sp = split_dir / f"{out_p.stem}_{fl['floor_id']}_{mode}.dxf"
                 sdoc.saveas(str(sp))
                 single_files.append(sp)
                 print(f"[dxf-sheet] -> {sp}")
         for gi, (gid, stitle, chunk) in enumerate(detail_groups, 1):
             sno = str(chunk[0].get("sheet_no") or f"结施-大样{gi}")
-            sdoc = create_base_doc(scale=args.scale)
-            render_details_sheet(sdoc, ir, chunk, ox=0.0, oy=0.0, scale=args.scale, sheet_title=stitle, sheet_no=sno, text_cfg=text_cfg)
-            sp = split_dir / f"{out_path.stem}_detail_{gi}.dxf"
+            sdoc = create_base_doc(scale=scale)
+            render_details_sheet(sdoc, ir, chunk, ox=0.0, oy=0.0, scale=scale, sheet_title=stitle, sheet_no=sno, text_cfg=text_cfg)
+            sp = split_dir / f"{out_p.stem}_detail_{gi}.dxf"
             sdoc.saveas(str(sp))
             single_files.append(sp)
             print(f"[dxf-sheet] -> {sp}")
 
-    if args.preview_dir:
-        pdir = Path(args.preview_dir)
+    if preview_dir:
+        pdir = Path(preview_dir)
         for sp in single_files:
-            export_preview_png(sp, pdir / f"{sp.stem}_preview.png", dpi=args.preview_dpi)
+            export_preview_png(sp, pdir / f"{sp.stem}_preview.png", dpi=preview_dpi)
+    return out_p
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Render structural IR JSON to Company/TSSD/YJK compatible DXF (v9)")
+    parser.add_argument("ir_json", help="Input validated IR JSON path")
+    parser.add_argument("--out", required=True, help="Output combined DXF path")
+    parser.add_argument("--scale", type=float, default=100.0)
+    parser.add_argument("--split-sheets", action="store_true")
+    parser.add_argument("--preview-dir", help="Optional directory to export offline self-check PNG previews")
+    parser.add_argument("--preview-dpi", type=int, default=160, help="Preview PNG DPI (default 160)")
+    parser.add_argument("--scope", choices=["all", "upper", "floors"], default="all", help="Conversion location scope: all / upper / floors")
+    parser.add_argument("--floors", help="Floor IDs (comma-separated) or elevation range 'elev:min~max' when --scope floors")
+    parser.add_argument("--elements", help="Comma-separated element types: foundation,column,beam,slab,detail")
+    parser.add_argument("--text-size-mode", choices=["adaptive", "fixed"], help="Override IR text sizing mode: adaptive (default) vs fixed")
+    parser.add_argument("--text-height-mm", type=float, help="Fixed paper text height in mm when --text-size-mode fixed (e.g. 2.5)")
+    args = parser.parse_args()
+
+    ir = json.loads(Path(args.ir_json).read_text(encoding="utf-8"))
+    render_ir_to_dxf(
+        ir=ir,
+        out_path=args.out,
+        scale=args.scale,
+        scope=args.scope,
+        floors=args.floors,
+        elements=args.elements,
+        text_size_mode=args.text_size_mode,
+        text_height_mm=args.text_height_mm,
+        split_sheets=args.split_sheets,
+        preview_dir=args.preview_dir,
+        preview_dpi=args.preview_dpi,
+    )
 
 
 if __name__ == "__main__":

@@ -26,7 +26,13 @@ def main():
     finally:
         reference_db.close()
 
+    import sys
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    missing = (report.get("required_tables") or {}).get("missing_minimum_tables") or []
+    fk_issues = report.get("foreign_key_checks") or []
+    sys.exit(0 if (not missing and not fk_issues) else 2)
 
 
 if __name__ == "__main__":
