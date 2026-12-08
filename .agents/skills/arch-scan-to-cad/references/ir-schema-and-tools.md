@@ -143,8 +143,13 @@
 
 ### 3.1 四步确定性命令
 ```bash
-# 1. Layer-1 IR 硬校验（残缺图追加 --partial）
-python scripts/validate_ir.py outputs/<case>/ir.json --out outputs/<case>/validation.json
+# 0. 两阶段硬门禁状态机（Gear 1 强管控托管档全程必用；Gear 2 高能直通档用 build-dossier --from-ir 一键出确认书）
+python -X utf8 scripts/cad_workflow.py init --work-dir outputs/<case>/work --input <图纸路径>
+python -X utf8 scripts/cad_workflow.py next --work-dir outputs/<case>/work
+python -X utf8 scripts/cad_workflow.py build-dossier --from-ir outputs/<case>/ir.json --out outputs/<case>/understanding_dossier.md
+
+# 1. Layer-1 IR 硬校验（--strict-completeness 启用 6 项防偷懒完整性门禁；--normalize 容错吸收常见键别名；残缺图追加 --partial）
+python -X utf8 scripts/validate_ir.py outputs/<case>/ir.json --strict-completeness --out outputs/<case>/validation.json
 
 # 2. 生成 DXF（按用户对齐结果传 --scope / --floors / --elements / --text-size-mode）
 python scripts/render_dxf.py outputs/<case>/ir.json \
@@ -188,7 +193,12 @@ python scripts/import_legacy_dxf.py <legacy.dxf> --out outputs/<case>/draft_ir.j
 
 | 报错码（来源） | 含义 | 精确修复动作 |
 | :--- | :--- | :--- |
-| `SCHEMA_VIOLATION` (`validate_ir`) | IR 顶层或构件字段不满足 `scripts/core/ir_schema.json` Draft-2020-12 契约 | 按报错 `scope` 路径补齐必填键或修正字段类型 |
+| `SCHEMA_VIOLATION` (`validate_ir`) | IR 顶层或构件字段不满足 `scripts/core/ir_schema.json` Draft-2020-12 契约 | 按报错 `scope` 路径补齐必填键或修正字段类型（或经 `cad_workflow.py` / `--normalize` 吸收常见别名） |
+| `LAZY_PLACEHOLDER_DETECTED` (`validate_ir` / `cad_workflow`) | 检出 `...`、`其余同`、`省略`、`TBD` 等偷懒省略写法 | 彻底删除省略写法，逐一完整录入所有真实构件与配筋 |
+| `SLAB_COVERAGE_LOW` (`validate_ir`) | 楼板（含洞口/楼梯/扶梯/预制板）覆盖率低于 85% | 对照报错列出的精确缺失轴网跨格（如 `3~4/B~C`）逐格补全板块或开洞 |
+| `ORPHAN_COLUMN_NO_BEAM` (`validate_ir`) | 多根框架柱周围无相连梁或墙 | 对照报错柱号补全漏画主次梁网 |
+| `BEAM_MISSING_REBAR` / `SLAB_MISSING_REBAR` (`validate_ir`) | 非缺页梁或现浇板完全缺少配筋 | 补齐原图实配钢筋；确属模糊处标 `UNKNOWN` 并切 400% 截图问用户 |
+| `FLOOR_EMPTY_ELEMENTS` (`validate_ir`) | `sheet_modes` 声明了某类图纸但对应构件数组为空 | 补录该类构件或调整 `sheet_modes` |
 | `GRID_CLOSURE_FAIL` (`validate_ir`) | 分轴距之和 != 总尺寸 | 复核四向轴网条带，修正 `x_axes`/`y_axes` `coord_mm` 使差值为 `0mm` |
 | `REBAR_RAW_UNICODE` (`validate_ir`) | IR 混入裸 Unicode `Φ` | 全部替换为 `HPB235-d` / `HRB335-d` / `HRB400-d`（严禁写 `Φ`） |
 | `SLAB_FLOATING_NEG_BAR` (`validate_ir`) | 板负筋落于无墙无梁空区 | 检查 `edge` / `pos_mm` 或补绘遗漏次梁 |

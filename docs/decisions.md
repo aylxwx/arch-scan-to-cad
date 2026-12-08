@@ -301,6 +301,21 @@
 
 ---
 
+## ADR-021：跨 Agent 与国产/弱模型「一核双档（Dual-Gear）」硬门禁状态机架构（零损 Antigravity+Neon 主力体验）
+- **日期**：2026-12-08
+- **状态**：已采用（落地前已打回退标签 `v2.0-pre-dual-gear` + 本地快照 `outputs/_backup_pre_dual_gear/`；全仓 `pytest tests -v` 26/26 全绿 0 告警）
+- **背景**：
+  1. 在脱离 Antigravity + Gemini (Neon) 后，实测在 Codex / WorkBuddy / 豆包 / OpenCode 搭配 DeepSeek / GLM / Qwen / Step / Seed 等模型使用时，暴露出“只转绘局部跨格（偷懒截断）、高幻觉高错率、视觉与上下文 Token 消耗巨量、跳过理解原图与用户对齐”四大顽疾；
+  2. 同时需避免两类错误方案：① 长期分叉双分支导致一万多行核心代码维护漂移；② 一刀切把 Antigravity + Neon 也绑进繁琐逐片微命令拖慢主力体验。
+- **决策（同仓 `main` 一核双档）**：
+  1. **两阶段物理隔离状态机（`scripts/cad_workflow.py`）**：设立**硬锁 A（`01_alignment.json` 开工对齐确认）**与**硬锁 B（《原图完全理解与构件清点确认书》`02_understanding_dossier.md` 用户签核）**，未解锁前 `assemble` 与 `render_dxf.py --session` 物理拒收（退出码 `10`/`11`/`12`/`13`）；提供 `next` 单步教练命令及**极简扁平 CSV 分片录入**（比嵌套 JSON 省 ~65% 输出 Token、0 括号语法错、人类可直接如 Excel 抽核）；高能档支持 `build-dossier --from-ir` 1 秒产出同等规范理解确认书。
+  2. **容错归一化 + 6 项防偷懒完整性硬门禁（`scripts/core/ir_normalizer.py` + `scripts/validate_ir.py --strict-completeness`）**：无损吸收弱模型常见无歧义字段别名（`grid`/`from`/`left_top`/字符串箍筋等，绝不篡改材料牌号），并新增 `LAZY_PLACEHOLDER_DETECTED`、`SLAB_COVERAGE_LOW`（基于 `polygonize` 真实梁墙闭合房间，精准报出每一个缺失跨格，对 L 型/退台屋面 0 误报，实测 `simple05` 10 层覆盖率 `97.2%~100.0%`）、`ORPHAN_COLUMN_NO_BEAM`、`BEAM_MISSING_REBAR`、`SLAB_MISSING_REBAR`、`FLOOR_EMPTY_ELEMENTS`。
+  3. **面向国产视觉模型的 75% 省流预处理（`scripts/preprocess.py`）**：新增 `--prune-blank` 空白边自动剔除、`--budget eco`（`1400px` JPEG 紧致切片）、`--with-ruler` 归一化坐标刻度与瓦片编号水印、`extract-text` 矢量 PDF 0-Token 提字及零强制依赖可选 `--ocr-hint`（`rapidocr-onnxruntime` 钩子）。
+  4. **Skill 精准手术式「一核双档」升级**：`SKILL.md` 仅增 5 行（保持 ~111 行极简），将两条最高铁律置顶并设 Step 0 双档路由表；重型托管细则外置至按需读取的 `references/guided-strict-mode.md`（Antigravity + Neon 高能档 0 额外上下文负担，保留全部 `ask_question` 卡片与并发构 IR 顺滑体验）。
+- **影响**：一份 `main` 仓库同时实现“Antigravity + Neon 零回归反增战力”与“Codex / WorkBuddy / 豆包 / OpenCode + 国产模型硬轨可控、零偷懒、低 Token 稳定出图”，且保留 `v2.0-pre-dual-gear` 一键回退点。
+
+---
+
 <!-- 后续新增决策请复制以下模板：
 ## ADR-00X：<决策标题>
 - **日期**：YYYY-MM-DD

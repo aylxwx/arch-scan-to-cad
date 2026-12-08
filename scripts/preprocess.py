@@ -358,12 +358,167 @@ def cmd_axis_bands(args: argparse.Namespace) -> None:
             print(f"[axis] {name} -> {p}")
 
 
+BUDGET_PRESETS: dict[str, dict[str, int]] = {
+    "eco": {"overview_dim": 1200, "tile_dim": 1400, "quality": 82},
+    "standard": {"overview_dim": 2000, "tile_dim": 2400, "quality": 92},
+    "hd": {"overview_dim": 2600, "tile_dim": 3600, "quality": 95},
+}
+
+_OCR_ENGINE_CACHE: Any = None
+_OCR_CHECKED = False
+
+
+def _tile_content_metrics(pil_tile: Image.Image) -> tuple[float, float]:
+    """Return (ink_ratio, edge_ratio) for fast blank/empty-margin tile pruning."""
+    gray = cv2.cvtColor(np.array(pil_tile), cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape[:2]
+    if max(h, w) > 512:
+        sc = 512.0 / max(h, w)
+        gray = cv2.resize(gray, (max(16, int(w * sc)), max(16, int(h * sc))), interpolation=cv2.INTER_AREA)
+    med = float(np.median(gray))
+    ink_ratio = float(np.mean(np.abs(gray.astype(np.float32) - med) > 25.0))
+    edges = cv2.Canny(gray, 50, 150)
+    edge_ratio = float(np.mean(edges > 0))
+    return round(ink_ratio, 5), round(edge_ratio, 5)
+
+
+def _stamp_tile_ruler(pil_tile: Image.Image, tile_id: str, norm_box: list[float]) -> Image.Image:
+    """Add crisp white margin border with tile ID and global normalized coordinate ticks for weak VLMs."""
+    pad_t, pad_l, pad_r, pad_b = 34, 48, 16, 28
+    w, h = pil_tile.size
+    canvas = Image.new("RGB", (w + pad_l + pad_r, h + pad_t + pad_b), (255, 255, 255))
+    canvas.paste(pil_tile, (pad_l, pad_t))
+    dr = ImageDraw.Draw(canvas)
+    nx0, ny0, nx1, ny1 = norm_box
+
+    # Header banner & border box
+    dr.rectangle([pad_l, pad_t, pad_l + w - 1, pad_t + h - 1], outline=(200, 30, 30), width=2)
+    hdr = f"{tile_id} | norm x:[{nx0:.3f}..{nx1:.3f}] y:[{ny0:.3f}..{ny1:.3f}]"
+    dr.rectangle([pad_l, 2, min(pad_l + w, pad_l + 360), 22], fill=(200, 30, 30))
+    dr.text((pad_l + 6, 6), hdr, fill=(255, 255, 255))
+
+    # 5 normalized tick marks along X (bottom) and Y (left)
+    for k in range(5):
+        frac = k / 4.0
+        px = int(pad_l + frac * (w - 1))
+        xv = nx0 + frac * (nx1 - nx0)
+        dr.line([(px, pad_t + h), (px, pad_t + h + 6)], fill=(180, 30, 30), width=2)
+        dr.text((max(pad_l, min(pad_l + w - 34, px - 14)), pad_t + h + 8), f"{xv:.2f}", fill=(160, 20, 20))
+
+        py = int(pad_t + frac * (h - 1))
+        yv = ny0 + frac * (ny1 - ny0)
+        dr.line([(pad_l - 6, py), (pad_l, py)], fill=(180, 30, 30), width=2)
+        dr.text((4, max(pad_t, min(pad_t + h - 12, py - 6))), f"{yv:.2f}", fill=(160, 20, 20))
+    return canvas
+
+
+def _try_optional_ocr_hint(pil_img: Image.Image) -> list[dict[str, Any]] | None:
+    """Optional zero-mandatory-dependency RapidOCR cross-check hook (auto-skipped if not installed)."""
+    global _OCR_ENGINE_CACHE, _OCR_CHECKED
+    if not _OCR_CHECKED:
+        _OCR_CHECKED = True
+        try:
+            from rapidocr_onnxruntime import RapidOCR  # type: ignore
+            _OCR_ENGINE_CACHE = RapidOCR()
+        except Exception:
+            _OCR_ENGINE_CACHE = None
+    if _OCR_ENGINE_CACHE is None:
+        return None
+    w, h = pil_img.size
+    res, _ = _OCR_ENGINE_CACHE(np.array(pil_img))
+    hints: list[dict[str, Any]] = []
+    for item in res or []:
+        box, txt, score = item[0], str(item[1]).strip(), float(item[2])
+        if not txt or score < 0.45:
+            continue
+        xs = [float(p[0]) for p in box]
+        ys = [float(p[1]) for p in box]
+        hints.append({
+            "text": txt,
+            "score": round(score, 3),
+            "norm_box": [round(min(xs) / w, 4), round(min(ys) / h, 4), round(max(xs) / w, 4), round(max(ys) / h, 4)],
+        })
+    return hints
+
+
+def extract_vector_pdf_text(pdf_path: str | Path, pages_spec: str = "all") -> dict[str, Any]:
+    """Extract embedded text & coordinates from vector PDF pages with ZERO vision tokens."""
+    doc = pdfium.PdfDocument(str(pdf_path))
+    page_list = parse_pages(pages_spec, len(doc))
+    pages_out: list[dict[str, Any]] = []
+    total_items = 0
+    for pno in page_list:
+        page = doc[pno - 1]
+        w_pt, h_pt = page.get_size()
+        tp = page.get_textpage()
+        full_txt = tp.get_text_range() or ""
+        n_rects = tp.count_rects()
+        items: list[dict[str, Any]] = []
+        for idx in range(min(n_rects, 15000)):
+            left, bottom, right, top = tp.get_rect(idx)
+            seg = (tp.get_text_bounded(left=left, bottom=bottom, right=right, top=top) or "").strip()
+            if not seg:
+                continue
+            # Convert PDF bottom-left pt -> image top-left normalized [0..1] + mm
+            nx0 = max(0.0, min(1.0, left / max(w_pt, 1.0)))
+            nx1 = max(0.0, min(1.0, right / max(w_pt, 1.0)))
+            ny0 = max(0.0, min(1.0, 1.0 - top / max(h_pt, 1.0)))
+            ny1 = max(0.0, min(1.0, 1.0 - bottom / max(h_pt, 1.0)))
+            items.append({
+                "text": seg,
+                "norm_box": [round(nx0, 4), round(ny0, 4), round(nx1, 4), round(ny1, 4)],
+                "mm_xy": [round(left * 25.4 / 72.0, 1), round(bottom * 25.4 / 72.0, 1)],
+            })
+        tp.close()
+        page.close()
+        total_items += len(items)
+        pages_out.append({
+            "page": pno,
+            "w_mm": round(w_pt * 25.4 / 72.0, 1),
+            "h_mm": round(h_pt * 25.4 / 72.0, 1),
+            "char_count": len(full_txt.strip()),
+            "item_count": len(items),
+            "is_vector_text_rich": len(full_txt.strip()) >= 30,
+            "items": items,
+        })
+    doc.close()
+    return {
+        "file": Path(pdf_path).name,
+        "pages_scanned": len(pages_out),
+        "total_text_items": total_items,
+        "pages": pages_out,
+    }
+
+
+def cmd_extract_text(args: argparse.Namespace) -> None:
+    res = extract_vector_pdf_text(args.pdf, pages_spec=args.pages)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    summary = {
+        "file": res["file"],
+        "pages_scanned": res["pages_scanned"],
+        "total_text_items": res["total_text_items"],
+        "pages_summary": [
+            {"page": p["page"], "char_count": p["char_count"], "item_count": p["item_count"], "is_vector_text_rich": p["is_vector_text_rich"]}
+            for p in res["pages"]
+        ],
+        "out": args.out,
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
 def cmd_tiles(args: argparse.Namespace) -> None:
-    """Slice a region of interest into overlapping high-res tiles + draw a labeled tile map."""
+    """Slice a region of interest into overlapping tiles (supports eco budget, blank-tile pruning, rulers & optional OCR hints)."""
     img = _open_image_rgb(args.image)
     w, h = img.size
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    preset = BUDGET_PRESETS[args.budget]
+    eff_max_dim = args.max_dim if args.max_dim is not None else preset["tile_dim"]
+    eff_quality = preset["quality"]
 
     rx0, ry0, rx1, ry1 = [float(v) for v in args.roi.split(",")]
     x_start, y_start = int(rx0 * w), int(ry0 * h)
@@ -377,11 +532,14 @@ def cmd_tiles(args: argparse.Namespace) -> None:
     pad_y = int(step_y * ov)
 
     # Create overview map
-    map_scale = min(1.0, 2200.0 / max(w, h))
-    ov_map = img.resize((int(w * map_scale), int(h * map_scale)), Image.Resampling.LANCZOS)
+    map_scale = min(1.0, float(preset["overview_dim"]) / max(w, h))
+    ov_map = img.resize((max(1, int(w * map_scale)), max(1, int(h * map_scale))), Image.Resampling.LANCZOS)
     draw = ImageDraw.Draw(ov_map)
 
     tiles_meta = []
+    pruned_count = 0
+    ocr_warned = False
+
     for r in range(rows):
         for c in range(cols):
             tx0 = max(0, int(x_start + c * step_x) - pad_x)
@@ -389,32 +547,71 @@ def cmd_tiles(args: argparse.Namespace) -> None:
             tx1 = min(w, int(x_start + (c + 1) * step_x) + pad_x)
             ty1 = min(h, int(y_start + (r + 1) * step_y) + pad_y)
             tid = f"T_r{r+1}c{c+1}"
+            norm_box = [round(tx0 / w, 4), round(ty0 / h, 4), round(tx1 / w, 4), round(ty1 / h, 4)]
 
             sub = img.crop((tx0, ty0, tx1, ty1))
+            ink_ratio, edge_ratio = _tile_content_metrics(sub)
+            is_blank = bool(args.prune_blank and edge_ratio < 0.0025 and ink_ratio < 0.008)
+
+            box_m = [int(tx0 * map_scale), int(ty0 * map_scale), int(tx1 * map_scale), int(ty1 * map_scale)]
+            if is_blank:
+                pruned_count += 1
+                draw.rectangle(box_m, outline=(150, 150, 150), width=2)
+                draw.text((box_m[0] + 6, box_m[1] + 5), f"{tid}[BLANK]", fill=(120, 120, 120))
+                tiles_meta.append({
+                    "tile_id": tid,
+                    "status": "pruned_blank",
+                    "ink_ratio": ink_ratio,
+                    "edge_ratio": edge_ratio,
+                    "px_box": [tx0, ty0, tx1, ty1],
+                    "norm_box": norm_box,
+                    "saved_px": None,
+                    "path": None,
+                })
+                print(f"[tile-pruned-blank] {tid}: ink={ink_ratio} edge={edge_ratio}")
+                continue
+
             if args.enhance != "none":
                 sub = enhance_image(sub, args.enhance)
-            tpath = out_dir / f"{tid}.jpg"
-            sz = save_image(sub, tpath, max_dim=args.max_dim)
 
-            # Draw box on overview map
-            box_m = [int(tx0 * map_scale), int(ty0 * map_scale), int(tx1 * map_scale), int(ty1 * map_scale)]
+            ocr_hint_path = None
+            if args.ocr_hint:
+                hints = _try_optional_ocr_hint(sub)
+                if hints is not None:
+                    ocr_hint_path = str(out_dir / f"{tid}_ocr_hint.json")
+                    Path(ocr_hint_path).write_text(json.dumps(hints, ensure_ascii=False, indent=2), encoding="utf-8")
+                elif not ocr_warned:
+                    ocr_warned = True
+                    print("[ocr-hint] rapidocr_onnxruntime 未安装，已跳过可选本地 OCR 辅助提示。", file=sys.stderr)
+
+            out_tile = _stamp_tile_ruler(sub, tid, norm_box) if args.with_ruler else sub
+            tpath = out_dir / f"{tid}.jpg"
+            sz = save_image(out_tile, tpath, max_dim=eff_max_dim, quality=eff_quality)
+
             draw.rectangle(box_m, outline=(220, 30, 30), width=3)
             draw.rectangle([box_m[0], box_m[1], box_m[0] + 75, box_m[1] + 24], fill=(220, 30, 30))
             draw.text((box_m[0] + 6, box_m[1] + 5), tid, fill=(255, 255, 255))
 
-            tiles_meta.append({
+            entry: dict[str, Any] = {
                 "tile_id": tid,
+                "status": "active",
+                "ink_ratio": ink_ratio,
+                "edge_ratio": edge_ratio,
                 "px_box": [tx0, ty0, tx1, ty1],
-                "norm_box": [round(tx0 / w, 4), round(ty0 / h, 4), round(tx1 / w, 4), round(ty1 / h, 4)],
+                "norm_box": norm_box,
                 "saved_px": list(sz),
                 "path": str(tpath),
-            })
-            print(f"[tile] {tid}: {sz} -> {tpath}")
+            }
+            if ocr_hint_path:
+                entry["ocr_hint_path"] = ocr_hint_path
+            tiles_meta.append(entry)
+            print(f"[tile] {tid}: {sz} (ink={ink_ratio}) -> {tpath}")
 
     map_path = out_dir / "tile_map.jpg"
-    ov_map.save(map_path, quality=88)
+    ov_map.save(map_path, quality=eff_quality)
     (out_dir / "tiles_manifest.json").write_text(json.dumps(tiles_meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[tile-map] -> {map_path}")
+    active_n = len(tiles_meta) - pruned_count
+    print(f"[tile-map] active={active_n} pruned_blank={pruned_count} budget={args.budget} -> {map_path}")
 
 
 def _fit_mm_to_px_matrix(src_mm: np.ndarray, dst_px: np.ndarray) -> tuple[np.ndarray, str, float]:
@@ -751,9 +948,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_tl.add_argument("--rows", type=int, default=2)
     p_tl.add_argument("--overlap", type=float, default=0.22)
     p_tl.add_argument("--roi", default="0.0,0.0,1.0,1.0", help="Normalized ROI x0,y0,x1,y1")
-    p_tl.add_argument("--max-dim", type=int, default=2400)
+    p_tl.add_argument("--budget", choices=["eco", "standard", "hd"], default="standard", help="Vision token budget preset: eco (1400px, Chinese VLMs) / standard (2400px) / hd (3600px)")
+    p_tl.add_argument("--max-dim", type=int, default=None, help="Explicit max dimension override (defaults to --budget preset)")
+    p_tl.add_argument("--prune-blank", dest="prune_blank", action="store_true", default=True, help="Auto-prune empty/blank margin tiles (default ON)")
+    p_tl.add_argument("--no-prune-blank", dest="prune_blank", action="store_false", help="Disable blank-tile pruning")
+    p_tl.add_argument("--with-ruler", action="store_true", help="Stamp tile ID and global normalized coordinate ticks on tile borders")
+    p_tl.add_argument("--ocr-hint", action="store_true", help="Optional rapidocr_onnxruntime cross-check hint JSON (auto-skipped if not installed)")
     p_tl.add_argument("--enhance", choices=["none", "blueprint", "shadow", "gray_gamma"], default="none")
     p_tl.set_defaults(func=cmd_tiles)
+
+    p_et = sub.add_parser("extract-text", help="Extract embedded text + coordinates from vector PDF (0 vision tokens)")
+    p_et.add_argument("pdf")
+    p_et.add_argument("--pages", default="all", help="1-based page list e.g. '1,3-4' or 'all'")
+    p_et.add_argument("--out", default=None, help="Optional JSON output path")
+    p_et.set_defaults(func=cmd_extract_text)
 
     p_ov = sub.add_parser("overlay", help="Project IR geometry onto original scan via 2/3/4-pt transform for QA")
     p_ov.add_argument("--image", required=True, help="Original scanned/photographed blueprint image")

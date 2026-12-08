@@ -34,19 +34,23 @@
 
 ```bash
 # 1. 探测 PDF 页数、纸张尺寸、旋转角与内嵌原图真实像素（第一步必做！）
-python scripts/preprocess.py inspect <input.pdf> --out outputs/<case>/inspect.json
+python -X utf8 scripts/preprocess.py inspect <input.pdf> --out outputs/<case>/inspect.json
+
+# 1b. 若为矢量 PDF，优先 0 视觉 Token 提取全页嵌入式文本与精确坐标（大幅省 Token + 零误读！）
+python -X utf8 scripts/preprocess.py extract-text <input.pdf> --pages all --out outputs/<case>/text_layer.json
 
 # 2. 按原生分辨率渲染指定页（支持 --rotate 90/180/270、--split-y 0.50 拆上下双图、--enhance blueprint|shadow|gray_gamma）
-python scripts/preprocess.py render <input.pdf> --pages 1,3-5 --out outputs/<case>/pages --enhance shadow --overview
+python -X utf8 scripts/preprocess.py render <input.pdf> --pages 1,3-5 --out outputs/<case>/pages --enhance shadow --overview
 
-# 3. 裁切四向轴网与尺寸条带（超宽横向条带自动左右分片防文字压缩）
-python scripts/preprocess.py axis-bands <page_raw.png> --out outputs/<case>/axes --margin 0.18 --enhance blueprint
+# 3. 裁切四向轴网与尺寸条带（超宽横向/超高竖向条带均自动二分防文字压缩）
+python -X utf8 scripts/preprocess.py axis-bands <page_raw.png> --out outputs/<case>/axes --margin 0.18 --enhance blueprint
 
 # 4. 按归一化坐标精准裁切指定大样/配筋表/总说明（name:x0,y0,x1,y1;...）
-python scripts/preprocess.py crop <page_raw.png> --boxes "notes:0.65,0.05,0.98,0.85;detail1:0.10,0.40,0.45,0.75" --out outputs/<case>/crops --max-dim 2600
+python -X utf8 scripts/preprocess.py crop <page_raw.png> --boxes "notes:0.65,0.05,0.98,0.85;detail1:0.10,0.40,0.45,0.75" --out outputs/<case>/crops --max-dim 2600
 
-# 5. 对超大密集平面图生成带 22% 重叠的高清瓦片及红色网格索引图 tile_map.jpg
-python scripts/preprocess.py tiles <page_raw.png> --out outputs/<case>/tiles --cols 4 --rows 2 --overlap 0.22 --roi 0.05,0.08,0.92,0.92
+# 5. 生成重叠瓦片与索引图（默认 --prune-blank 自动剔除空白边省 30%~50% Token；
+#    跨 Agent/国产视觉模型推荐加 --budget eco --with-ruler，输出 1400px 带坐标刻度瓦片，并可选 --ocr-hint）
+python -X utf8 scripts/preprocess.py tiles <page_raw.png> --out outputs/<case>/tiles --cols 4 --rows 3 --overlap 0.22 --roi 0.05,0.08,0.92,0.92 --budget eco --prune-blank --with-ruler
 ```
 
 **直接拿到单张照片/扫描图（非 PDF）时**：跳过 `inspect` 和 `render`，直接对图片文件运行 `axis-bands`、`crop`、`tiles` 即可。

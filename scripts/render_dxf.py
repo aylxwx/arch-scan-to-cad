@@ -4445,7 +4445,21 @@ def main() -> None:
     parser.add_argument("--elements", help="Comma-separated element types: foundation,column,beam,slab,detail")
     parser.add_argument("--text-size-mode", choices=["adaptive", "fixed"], help="Override IR text sizing mode: adaptive (default) vs fixed")
     parser.add_argument("--text-height-mm", type=float, help="Fixed paper text height in mm when --text-size-mode fixed (e.g. 2.5)")
+    parser.add_argument("--session", default=None, help="Optional cad_workflow.py 00_session.json path to enforce hard alignment & understanding locks")
     args = parser.parse_args()
+
+    if args.session:
+        sess_p = Path(args.session)
+        if not sess_p.is_file():
+            print(f"[BLOCKED] 指定的会话状态文件不存在: {sess_p}", file=sys.stderr)
+            sys.exit(10)
+        sess = json.loads(sess_p.read_text(encoding="utf-8"))
+        if not sess.get("alignment_confirmed"):
+            print("[BLOCKED] 闸门 A 未解锁：尚未完成开工对齐确认（请先与用户对齐并执行 cad_workflow.py confirm-alignment）。", file=sys.stderr)
+            sys.exit(10)
+        if not sess.get("understanding_confirmed"):
+            print("[BLOCKED] 闸门 B 未解锁：尚未完成《原图完全理解与构件清点确认书》用户签核（请先执行 build-dossier 并由用户确认后运行 confirm-understanding）。", file=sys.stderr)
+            sys.exit(11)
 
     ir = json.loads(Path(args.ir_json).read_text(encoding="utf-8"))
     render_ir_to_dxf(

@@ -23,6 +23,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from core.geom_engine import OPENING_SLAB_KINDS, resolve_pt
+from core.ir_normalizer import normalize_ir, scan_lazy_placeholders
 from core.material_parser import DEPRECATED_REBAR_GRADES, RAW_UNICODE_REBAR_RE, VALID_REBAR_GRADES
 
 ERROR_FIX_HINTS: dict[str, str] = {
@@ -57,13 +59,28 @@ ERROR_FIX_HINTS: dict[str, str] = {
     "DETAIL_BAD_SCALE": "在 details[] 中设置合法比例数字 scale（1~100，如 20 表示 1:20）。",
     "DETAIL_EMPTY_GEOM": "每个大样必须至少包含 section_polygons / lines / rebar_lines 之一。",
     "DETAIL_BAD_ITEM": "检查 details[] 内 lines/dims/rebar_callouts/rebar_dots/axis_bubbles/elevations/texts 的必填坐标与文本键。",
+    "LAZY_PLACEHOLDER_DETECTED": "严禁使用 '...'、'同理'、'省略'、'其余同'、'TBD' 等偷懒省略写法！请逐一完整录入所有真实构件与配筋。",
+    "SLAB_COVERAGE_LOW": "本层楼板（含现浇板/预制板/开洞/楼梯/扶梯）几何覆盖率偏低，疑似漏画部分跨格；请对照报错列出的缺失轴网跨格逐格补全。",
+    "ORPHAN_COLUMN_NO_BEAM": "检出多根框架柱无任何相连梁或承重墙，疑似漏画梁网格；请对照报错柱号补全相连主次梁。",
+    "BEAM_MISSING_REBAR": "存在未标缺页（missing_detail_ref）但完全缺少箍筋与纵筋的梁；请补齐原图实配钢筋，看不清处记为 UNKNOWN 并向用户确认。",
+    "SLAB_MISSING_REBAR": "存在既无 bottom_x/bottom_y 又无全层 default_bottom_rebar 的现浇板；请补齐原图板底配筋。",
+    "FLOOR_EMPTY_ELEMENTS": "sheet_modes 声明了出图类型（column/beam/slab），但对应构件列表为空；请补全该类构件或调整 sheet_modes。",
 }
 
 
-def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
+def validate_ir(
+    ir: dict,
+    partial_mode: bool = False,
+    strict_completeness: bool = False,
+    auto_normalize: bool = False,
+) -> dict:
+    norm_log: list[str] = []
+    if auto_normalize:
+        ir, norm_log = normalize_ir(ir)
     errors: list[dict] = []
     warnings: list[dict] = []
     info: list[dict] = []
+    completeness_metrics: list[dict] = []
 
     def add(bucket: list, code: str, scope: str, msg: str) -> None:
         item = {"code": code, "scope": scope, "message": msg}
@@ -90,6 +107,10 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
                 add(errors, "SCHEMA_VIOLATION", jpath, f"IR 结构不符合正式 JSON Schema: {verr.message}")
         except ImportError:
             pass
+
+    # 0b. Anti-laziness placeholder scan (ALWAYS hard error — zero ellipsis/omission tolerance!)
+    for p_path, p_kind, p_snip in scan_lazy_placeholders(ir):
+        add(errors, "LAZY_PLACEHOLDER_DETECTED", p_path, f"检测到疑似偷懒省略占位符 ({p_kind}): {p_snip}")
 
     # 1. Project meta & materials faithfulness
     meta = ir.get("project_meta", {})
@@ -678,8 +699,205 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
             f"尚有 {len(unresolved)} 项低置信度/存疑项未拍板，将全部标入 CAD CHECK_REVIEW 修订云线层",
         )
 
+    # 5b. Anti-Laziness Global Completeness Gates (warnings by default; hard errors under --strict-completeness)
+    comp_bucket = errors if strict_completeness else warnings
+    try:
+        from shapely.geometry import LineString as _LS, MultiPoint as _MP, Point as _Pt, Polygon as _Poly, box as _sbox
+        from shapely.ops import polygonize as _polyz, unary_union as _uu
+
+        for fl in ir.get("floors", []):
+            fid = str(fl.get("floor_id") or "UNKNOWN")
+            ftype = str(fl.get("floor_type", "standard")).lower()
+            if ftype == "foundation":
+                continue
+            grid = fl.get("grid") or {}
+            x_axes = grid.get("x_axes") or []
+            y_axes = grid.get("y_axes") or []
+            if len(x_axes) < 2 or len(y_axes) < 2:
+                continue
+            x_map = {str(a["label"]): float(a["coord_mm"]) for a in x_axes if "label" in a and "coord_mm" in a}
+            y_map = {str(a["label"]): float(a["coord_mm"]) for a in y_axes if "label" in a and "coord_mm" in a}
+            modes = [str(m).lower() for m in (fl.get("sheet_modes") or [])]
+            cols = fl.get("columns") or []
+            walls = fl.get("walls") or []
+            beams = fl.get("beams") or []
+            slabs = fl.get("slabs") or []
+
+            # Empty element list vs declared sheet_modes
+            if "beam" in modes and not beams and not walls:
+                add(comp_bucket, "FLOOR_EMPTY_ELEMENTS", fid, "sheet_modes 包含 'beam'，但本层 beams 为空")
+            if "slab" in modes and not slabs:
+                add(comp_bucket, "FLOOR_EMPTY_ELEMENTS", fid, "sheet_modes 包含 'slab'，但本层 slabs 为空")
+            if "column" in modes and not cols and not walls:
+                add(comp_bucket, "FLOOR_EMPTY_ELEMENTS", fid, "sheet_modes 包含 'column'，但本层 columns 为空")
+
+            # Beam rebar completeness
+            if not is_partial:
+                no_rb_beams = []
+                for bm in beams:
+                    bk = str(bm.get("kind", "")).lower()
+                    if bk in ("virtual_beam", "lintel"):
+                        continue
+                    cent = bm.get("centralized") or {}
+                    if cent.get("missing_detail_ref"):
+                        continue
+                    has_st = bool(cent.get("stirrup"))
+                    has_long = bool(cent.get("top_continuous") or cent.get("bottom_continuous"))
+                    has_sp = any(
+                        sp.get("left_support_top") or sp.get("right_support_top") or sp.get("mid_bottom") or sp.get("cantilever_top")
+                        for sp in (bm.get("spans") or bm.get("in_situ_spans") or [])
+                    )
+                    if not (has_st or has_long or has_sp):
+                        no_rb_beams.append(str(bm.get("id", "?")))
+                if no_rb_beams:
+                    add(comp_bucket, "BEAM_MISSING_REBAR", fid, f"有 {len(no_rb_beams)} 根梁既无箍筋又无纵筋且未标缺页: {', '.join(no_rb_beams[:12])}")
+
+                # Slab rebar completeness
+                has_fl_def_rb = bool(fl.get("default_bottom_rebar"))
+                no_rb_slabs = []
+                for idx_s, sl in enumerate(slabs):
+                    sk = str(sl.get("kind", "cast_in_place")).lower()
+                    if sk != "cast_in_place":
+                        continue
+                    br = sl.get("bottom_rebar") or {}
+                    has_b = bool(sl.get("bottom_x") or sl.get("bottom_y") or br.get("x") or br.get("y") or has_fl_def_rb)
+                    if not has_b:
+                        no_rb_slabs.append(str(sl.get("id") or sl.get("tag_name") or f"SLAB_{idx_s + 1}"))
+                if no_rb_slabs:
+                    add(comp_bucket, "SLAB_MISSING_REBAR", fid, f"有 {len(no_rb_slabs)} 块现浇板缺少板底配筋且无全层默认底筋: {', '.join(no_rb_slabs[:12])}")
+
+            # Collect beam + wall skeleton lines for orphan column & slab coverage checks
+            skel_lines = []
+            skel_pts = []
+            for bm in beams:
+                if bm.get("start_grid") and bm.get("end_grid"):
+                    try:
+                        p0 = resolve_pt(bm["start_grid"], x_map, y_map)
+                        p1 = resolve_pt(bm["end_grid"], x_map, y_map)
+                        skel_lines.append(_LS([p0, p1]))
+                        skel_pts.extend([p0, p1])
+                    except Exception:
+                        pass
+                elif bm.get("axis_line"):
+                    al = bm["axis_line"]
+                    try:
+                        off = float(al.get("offset_mm", 0.0))
+                        if str(al.get("type")) == "horizontal":
+                            yv = y_map[str(al["axis"])] + off
+                            p0, p1 = (x_map[str(al["from"])], yv), (x_map[str(al["to"])], yv)
+                        else:
+                            xv = x_map[str(al["axis"])] + off
+                            p0, p1 = (xv, y_map[str(al["from"])]), (xv, y_map[str(al["to"])])
+                        skel_lines.append(_LS([p0, p1]))
+                        skel_pts.extend([p0, p1])
+                    except Exception:
+                        pass
+            for wl in walls:
+                try:
+                    p0 = resolve_pt(wl["start_grid"], x_map, y_map)
+                    p1 = resolve_pt(wl["end_grid"], x_map, y_map)
+                    skel_lines.append(_LS([p0, p1]))
+                    skel_pts.extend([p0, p1])
+                except Exception:
+                    pass
+
+            # Orphan frame columns without any connected beam/wall
+            orphan_cols: list[str] = []
+            frame_cols = [
+                c for c in cols
+                if str(c.get("kind", "rc_column")).lower() in ("rc_column", "frame_column", "column")
+            ]
+            for c in cols:
+                try:
+                    skel_pts.append(resolve_pt(c["grid_pos"], x_map, y_map))
+                except Exception:
+                    pass
+            if ("beam" in modes or beams) and frame_cols and skel_lines:
+                skel_u = _uu(skel_lines)
+                for c in frame_cols:
+                    try:
+                        cx, cy = resolve_pt(c["grid_pos"], x_map, y_map)
+                        sec = c.get("section") or {}
+                        reach = max(float(sec.get("b_mm") or sec.get("diameter_mm") or 500.0), float(sec.get("h_mm") or sec.get("diameter_mm") or 500.0)) * 0.75 + 300.0
+                        if skel_u.distance(_Pt(cx, cy)) > reach:
+                            orphan_cols.append(f"{c.get('id', '?')}@{c['grid_pos'].get('x')}/{c['grid_pos'].get('y')}")
+                    except Exception:
+                        pass
+                if len(orphan_cols) >= 2 and (len(orphan_cols) / max(1, len(frame_cols))) > 0.10:
+                    add(
+                        comp_bucket,
+                        "ORPHAN_COLUMN_NO_BEAM",
+                        fid,
+                        f"有 {len(orphan_cols)}/{len(frame_cols)} 根框架柱周围无相连梁/墙（疑似漏画梁网）: {', '.join(orphan_cols[:10])}",
+                    )
+
+            # Slab geometric coverage ratio + exact missing grid bays
+            slab_cov_pct: float | None = None
+            missing_bays: list[str] = []
+            if ("slab" in modes or not modes) and slabs and not is_partial:
+                slab_boxes = []
+                for sl in slabs:
+                    bg = sl.get("boundary_grids") or {}
+                    gx = bg.get("x") or []
+                    gy = bg.get("y") or []
+                    if len(gx) == 2 and len(gy) == 2 and str(gx[0]) in x_map and str(gx[1]) in x_map and str(gy[0]) in y_map and str(gy[1]) in y_map:
+                        sx0 = x_map[str(gx[0])] + float(bg.get("dx0_mm", 0.0))
+                        sx1 = x_map[str(gx[1])] + float(bg.get("dx1_mm", 0.0))
+                        sy0 = y_map[str(gy[0])] + float(bg.get("dy0_mm", 0.0))
+                        sy1 = y_map[str(gy[1])] + float(bg.get("dy1_mm", 0.0))
+                        if abs(sx1 - sx0) > 10 and abs(sy1 - sy0) > 10:
+                            slab_boxes.append(_sbox(min(sx0, sx1), min(sy0, sy1), max(sx0, sx1), max(sy0, sy1)))
+                if slab_boxes:
+                    slabs_u = _uu(slab_boxes)
+                    # Prefer true closed beam/wall structural footprint (handles L-wings & roof penthouses cleanly!)
+                    closed_rooms = [p for p in _polyz(_uu(skel_lines)) if p.area > 4e5] if skel_lines else []
+                    if closed_rooms:
+                        hull = _uu(closed_rooms)
+                    elif len(skel_pts) >= 3:
+                        hull = _MP(skel_pts).convex_hull
+                    else:
+                        xs_all, ys_all = list(x_map.values()), list(y_map.values())
+                        hull = _sbox(min(xs_all), min(ys_all), max(xs_all), max(ys_all))
+                    if hull.area > 1e5:
+                        cov_ratio = min(1.0, slabs_u.intersection(hull).area / hull.area)
+                        slab_cov_pct = round(cov_ratio * 100.0, 1)
+                        if cov_ratio < 0.85:
+                            xs_ord = sorted(((float(a["coord_mm"]), str(a["label"])) for a in x_axes))
+                            ys_ord = sorted(((float(a["coord_mm"]), str(a["label"])) for a in y_axes))
+                            for ix in range(len(xs_ord) - 1):
+                                for iy in range(len(ys_ord) - 1):
+                                    bx0, xl0 = xs_ord[ix]
+                                    bx1, xl1 = xs_ord[ix + 1]
+                                    by0, yl0 = ys_ord[iy]
+                                    by1, yl1 = ys_ord[iy + 1]
+                                    if (bx1 - bx0) < 400 or (by1 - by0) < 400:
+                                        continue
+                                    cell = _sbox(bx0, by0, bx1, by1)
+                                    if hull.contains(cell.centroid) and (slabs_u.intersection(cell).area / cell.area) < 0.15:
+                                        missing_bays.append(f"{xl0}~{xl1}/{yl0}~{yl1}")
+                            bay_hint = f"；疑似漏录跨格: {', '.join(missing_bays[:12])}" if missing_bays else ""
+                            add(
+                                comp_bucket,
+                                "SLAB_COVERAGE_LOW",
+                                fid,
+                                f"本层楼板（含开洞/扶梯/预制板）覆盖率为 {slab_cov_pct}% (<85%){bay_hint}",
+                            )
+
+            completeness_metrics.append({
+                "floor_id": fid,
+                "columns": len(cols),
+                "walls": len(walls),
+                "beams": len(beams),
+                "slabs": len(slabs),
+                "orphan_columns": len(orphan_cols),
+                "slab_coverage_pct": slab_cov_pct,
+                "missing_bays": missing_bays[:20],
+            })
+    except Exception:
+        pass
+
     passed = len(errors) == 0
-    return {
+    out_rep = {
         "passed": passed,
         "summary": {
             "errors": len(errors),
@@ -689,7 +907,11 @@ def validate_ir(ir: dict, partial_mode: bool = False) -> dict:
         "errors": errors,
         "warnings": warnings,
         "info": info,
+        "completeness": completeness_metrics,
     }
+    if norm_log:
+        out_rep["normalization_log"] = norm_log
+    return out_rep
 
 
 def main() -> None:
@@ -697,11 +919,18 @@ def main() -> None:
     parser.add_argument("ir_json", help="Path to IR JSON file")
     parser.add_argument("--out", help="Optional validation report JSON output path")
     parser.add_argument("--partial", action="store_true", help="Allow partial/missing-general-notes IR (downgrade missing rebar grade to warning)")
+    parser.add_argument("--strict-completeness", action="store_true", help="Promote anti-laziness completeness checks (slab coverage, orphan cols, missing rebar) to hard errors")
+    parser.add_argument("--normalize", action="store_true", help="Auto-normalize harmless syntactic key aliases before validating")
     parser.add_argument("--check-modeling", action="store_true", help="Run P2 3D superstructure modeling readiness and alignment checks")
     args = parser.parse_args()
 
     ir_data = json.loads(Path(args.ir_json).read_text(encoding="utf-8"))
-    report = validate_ir(ir_data, partial_mode=args.partial)
+    report = validate_ir(
+        ir_data,
+        partial_mode=args.partial,
+        strict_completeness=args.strict_completeness,
+        auto_normalize=args.normalize,
+    )
 
     if args.check_modeling:
         from model_core import diagnose_ir_for_modeling
