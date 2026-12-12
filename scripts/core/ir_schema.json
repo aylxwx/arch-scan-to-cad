@@ -79,7 +79,17 @@
           "columns": { "type": "array", "items": { "type": "object", "required": ["grid_pos", "section"] } },
           "walls": { "type": "array", "items": { "type": "object", "required": ["start_grid", "end_grid"] } },
           "beams": { "type": "array", "items": { "type": "object", "required": ["id", "centralized"] } },
-          "slabs": { "type": "array", "items": { "type": "object", "required": ["boundary_grids"] } }
+          "slabs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "anyOf": [
+                { "required": ["boundary_grids"] },
+                { "required": ["wing_boundary"] },
+                { "required": ["polygon_pts"] }
+              ]
+            }
+          }
         }
       }
     },

@@ -316,6 +316,22 @@
 
 ---
 
+## ADR-022：结构交圈硬校验、探索者标准 `|×|` 墙洞、旋转 OBB 避让与全证据图文审计报告
+- **日期**：2026-12-09
+- **状态**：已采用
+- **背景**：在复杂多体系老建筑案例 `simple06`（1993 年，含 45° 纯砖混斜翼 `W45`、框架主楼、乙段底框-砖混多段折形/错台墙与正八角形多功能厅）的多轮实图审图验收中，暴露出 5 类共性工程短板：① 板块跨内部次梁/墙合并、无支座悬空边及完整板图漏标相邻跨上部负筋；② 斜翼与折形墙易被简化拉直或误判功能（如将双卫 `W2/W4` 管井与双玄关 `W3` `Z` 形壁橱混淆）；③ 砌体墙洞此前沿用建筑四线窗扇/双虚线门画法，且墙顶圈梁（`QL`）易覆盖洞口；④ 旋转斜翼窄小板块 `h=xxx` 与负筋文字发生局部 OBB 碰撞；⑤ 自包含 HTML 审计报告第四章存疑项忽略 `crop`/`crop_after` 截图，且大尺寸 PNG 未压缩导致报告超百 MB。
+- **决策**：
+  1. **4 项结构交圈与完整负筋硬门禁（`scripts/validate_ir.py`）**：新增 `SLAB_OVERLAP_COLLISION`、`SLAB_SLICED_BY_BEAM_OR_WALL`、`SLAB_EDGE_UNSUPPORTED` 与 `SLAB_FULL_MISSING_NEG_BAR`，强制保证全楼板支承交圈、零跨梁合并、零重叠与完整板图逐边负筋覆盖；同步保持 `core/geom_engine.py` 多边形顶点保序（`edge_idx` 不乱序）。
+  2. **探索者 TSSD 标准结构墙洞画法 + 圈梁避让（`scripts/render_dxf.py`）**：严格对齐公司样板 `图层线形.dxf`，彻底废除建筑四线窗扇与双虚线门画法，砌体/剪力墙洞口统一绘为 **`WALL` 连续双黄线 + `WALL_HOLE`（白实线 `ACI 7`）两端垂墙封口线与对角 `×` 交叉线**（自动扣除柱区，剪力墙 `WALL_HATCH` 在洞口断开）；将 `kind="ring_beam"` 与普通梁分离，使圈梁绝不遮挡或吞掉 `WALL_HOLE`。
+  3. **斜翼旋转 OBB 碰撞避让升级（`scripts/render_dxf.py`）**：`PlacementManager` 新增精确旋转 OBB 多边形碰撞（`_text_obb_and_aabb`）并接入旋转板块 `FLOOR_TEXT`（`h=xxx` 多候选+字高降档），同时支持斜翼轴号/尺寸单端控制（`u_bubble_ends`/`v_bubble_ends`），确保总图与 20 张独立分图 **`slab_text_overlaps == 0`**。
+  4. **设计指导聚焦型 HTML 报告 + 独立配筋清册 Excel 分离（`scripts/render_report.py` + `openpyxl`）**：
+     - 报告正文默认剥离已在图纸体现的冗长逐层梁板编号表，改为通过 `--out-xlsx` 单独导出 5 表规范化 Excel（`梁编号配筋表 / 板编号配筋表 / 柱编号配筋表 / 基础编号配筋表 / 构件体量总览`；构件表统一采用 **`层数 | 编号 | 配筋`** 三列精简格式，按 **`层数 → 编号`** 自然排序并去重合并）；
+     - 报告聚焦**总说明关键参数与钢筋折算比、新旧规范演进、荷载与抗震专项评估（`load_analysis`/`seismic_assessment`）、分区红线/三维建模/加固矩阵与 P0~P2 可勾选现场探坑清单（`design_guidance`）、建结不符及原设计问题并排证据卡、图纸不清与去章前后对照证据卡、缺图审计总表**，并配 KPI 看板、吸顶导航、风险筛选与点击全屏 Lightbox；`img_to_data_uri()` 对 >180KB 无损大图自动按 `max_side=1400, quality=84` 高清 JPEG 压缩（39 张高清证据截图报告由 131 MB 压至 **11.13 MB**，浏览器秒开）。
+  5. **实战读图与审查经验全面固化至 Skill**：将斜翼旋正像素标尺实测、折形/错台/八角墙与基础条基上下同步、双卫管井 vs `Z` 形壁橱辨识、探索者 `|×|` 墙洞、报告-Excel 分离与全证据 HTML 报告、以及 220-DPI 局部目视清查同步写入 `.agents/skills/arch-scan-to-cad/SKILL.md` 及 `references/structural-reading-audit.md`、`references/cad-tssd-22g101.md`、`docs/knowledge/cad-ezdxf-tssd-spec.md`。
+- **影响**：全仓自动化测试保持 **`pytest tests -v` 28/28 全绿**（含报告聚焦化与 Excel 导出测试）；`simple06` 全楼 7 层 20 张 22G101+TSSD 施工图、内嵌 39 张原图截图的 11.13 MB 离线 HTML 审计指导报告与 6 表独立 Excel 构件配筋清册实现 0 错误、0 警告、0 文字重叠、1:1 几何保真验收。
+
+---
+
 <!-- 后续新增决策请复制以下模板：
 ## ADR-00X：<决策标题>
 - **日期**：YYYY-MM-DD

@@ -28,7 +28,16 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from core.geom_engine import OPENING_SLAB_KINDS, make_strip_polygon, resolve_circle_diameter, resolve_pt
+from core.geom_engine import (
+    OPENING_SLAB_KINDS,
+    build_wings_map,
+    make_rotated_rect_polygon,
+    make_strip_polygon,
+    resolve_circle_diameter,
+    resolve_oblique_pt,
+    resolve_pt,
+    resolve_slab_polygon,
+)
 
 # Avoid PIL DecompressionBombWarning on legitimate A0 300-DPI blueprints (>100MP)
 Image.MAX_IMAGE_PIXELS = None
@@ -697,6 +706,7 @@ def render_ir_overlay(
     grid = floor.get("grid") or {}
     x_map = {str(a["label"]): float(a["coord_mm"]) for a in grid.get("x_axes", [])}
     y_map = {str(a["label"]): float(a["coord_mm"]) for a in grid.get("y_axes", [])}
+    wings_map = build_wings_map(grid, x_map, y_map)
 
     src_mm_list: list[list[float]] = []
     dst_px_list: list[list[float]] = []
@@ -708,7 +718,7 @@ def render_ir_overlay(
             if isinstance(g, (list, tuple)) and len(g) == 2:
                 mx, my = x_map[str(g[0])], y_map[str(g[1])]
             elif isinstance(g, dict):
-                mx, my = resolve_pt(g, x_map, y_map)
+                mx, my = resolve_pt(g, x_map, y_map, wings_map=wings_map)
             else:
                 raise ValueError(f"Unsupported anchor grid format: {g}")
         else:
@@ -746,6 +756,21 @@ def render_ir_overlay(
             cv2.line(overlay, tuple(pts[0]), tuple(pts[1]), (255, 220, 0), max(1, lw // 2), cv2.LINE_AA)
             cv2.putText(overlay, str(lbl), tuple(pts[0]), cv2.FONT_HERSHEY_SIMPLEX, max(0.6, lw * 0.3), (255, 220, 0), lw, cv2.LINE_AA)
             counts["axes"] += 1
+    for wm in wings_map.values():
+        u_vals = list(wm["u_map"].values())
+        v_vals = list(wm["v_map"].values())
+        if not u_vals or not v_vals:
+            continue
+        umin, umax = min(u_vals) - 1000.0, max(u_vals) + 1000.0
+        vmin, vmax = min(v_vals) - 1000.0, max(v_vals) + 1000.0
+        for ul, uv in wm["u_map"].items():
+            pts = _project_pts(H, [resolve_oblique_pt(wm["origin_xy"], wm["angle_deg"], uv, vmin), resolve_oblique_pt(wm["origin_xy"], wm["angle_deg"], uv, vmax)])
+            cv2.line(overlay, tuple(pts[0]), tuple(pts[1]), (255, 220, 0), max(1, lw // 2), cv2.LINE_AA)
+            counts["axes"] += 1
+        for vl, vv in wm["v_map"].items():
+            pts = _project_pts(H, [resolve_oblique_pt(wm["origin_xy"], wm["angle_deg"], umin, vv), resolve_oblique_pt(wm["origin_xy"], wm["angle_deg"], umax, vv)])
+            cv2.line(overlay, tuple(pts[0]), tuple(pts[1]), (255, 220, 0), max(1, lw // 2), cv2.LINE_AA)
+            counts["axes"] += 1
 
     # 2. Beams (Lime green: BGR (60, 230, 60))
     for bm in floor.get("beams", []):
@@ -754,8 +779,8 @@ def render_ir_overlay(
         p0 = p1 = None
         off = 0.0
         if bm.get("start_grid") and bm.get("end_grid"):
-            p0 = resolve_pt(bm["start_grid"], x_map, y_map)
-            p1 = resolve_pt(bm["end_grid"], x_map, y_map)
+            p0 = resolve_pt(bm["start_grid"], x_map, y_map, wings_map=wings_map)
+            p1 = resolve_pt(bm["end_grid"], x_map, y_map, wings_map=wings_map)
         elif bm.get("axis_line"):
             al = bm["axis_line"]
             off = float(al.get("offset_mm", 0.0))
@@ -784,8 +809,8 @@ def render_ir_overlay(
 
     # 3. Walls (Orange: BGR (0, 140, 255))
     for wl in floor.get("walls", []):
-        p0 = resolve_pt(wl["start_grid"], x_map, y_map)
-        p1 = resolve_pt(wl["end_grid"], x_map, y_map)
+        p0 = resolve_pt(wl["start_grid"], x_map, y_map, wings_map=wings_map)
+        p1 = resolve_pt(wl["end_grid"], x_map, y_map, wings_map=wings_map)
         if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 10.0:
             continue
         thick = float(wl.get("thickness_mm", 240.0))
@@ -801,7 +826,7 @@ def render_ir_overlay(
         gref = col.get("grid_pos") or col.get("grid")
         if not gref:
             continue
-        gx, gy = resolve_pt(gref, x_map, y_map)
+        gx, gy = resolve_pt(gref, x_map, y_map, wings_map=wings_map)
         cx = gx + float(col.get("offset_x_mm", 0.0))
         cy = gy + float(col.get("offset_y_mm", 0.0))
         sec = col.get("section") if isinstance(col.get("section"), dict) else col
@@ -812,12 +837,10 @@ def render_ir_overlay(
         else:
             bw = float(sec.get("b_mm", col.get("b_mm", 400.0)))
             hh = float(sec.get("h_mm", col.get("h_mm", 400.0)))
-            ring = [
-                (cx - bw / 2, cy - hh / 2),
-                (cx + bw / 2, cy - hh / 2),
-                (cx + bw / 2, cy + hh / 2),
-                (cx - bw / 2, cy + hh / 2),
-            ]
+            def_ang = float(wings_map[str(gref["wing"])]["angle_deg"]) if (isinstance(gref, dict) and gref.get("wing") in wings_map) else 0.0
+            rot_c = float(col.get("rotation_deg", sec.get("rotation_deg", def_ang)))
+            cpoly = make_rotated_rect_polygon(cx, cy, bw / 2, bw / 2, hh / 2, hh / 2, rot_c)
+            ring = list(cpoly.exterior.coords)[:-1]
         pts = _project_pts(H, ring)
         cv2.fillPoly(overlay, [pts], (230, 50, 230))
         cv2.polylines(base_bgr, [pts], True, (180, 0, 180), lw, cv2.LINE_AA)
@@ -828,17 +851,16 @@ def render_ir_overlay(
         sk = str(sl.get("kind", "cast_in_place")).lower()
         if sk not in OPENING_SLAB_KINDS:
             continue
-        bg = sl.get("boundary_grids") or {}
-        if "x" not in bg or "y" not in bg:
+        spoly = resolve_slab_polygon(sl, x_map, y_map, wings_map=wings_map)
+        if spoly is None or spoly.is_empty:
             continue
-        sx0 = x_map[str(bg["x"][0])] + float(bg.get("dx0_mm", 0.0))
-        sx1 = x_map[str(bg["x"][1])] + float(bg.get("dx1_mm", 0.0))
-        sy0 = y_map[str(bg["y"][0])] + float(bg.get("dy0_mm", 0.0))
-        sy1 = y_map[str(bg["y"][1])] + float(bg.get("dy1_mm", 0.0))
-        pts = _project_pts(H, [(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)])
+        ring = list(spoly.exterior.coords)[:-1]
+        pts = _project_pts(H, ring)
         cv2.polylines(overlay, [pts], True, (30, 30, 240), lw + 1, cv2.LINE_AA)
-        cv2.line(overlay, tuple(pts[0]), tuple(pts[2]), (30, 30, 240), lw, cv2.LINE_AA)
-        cv2.line(overlay, tuple(pts[1]), tuple(pts[3]), (30, 30, 240), lw, cv2.LINE_AA)
+        if len(pts) >= 4:
+            h = len(pts) // 2
+            cv2.line(overlay, tuple(pts[0]), tuple(pts[h]), (30, 30, 240), lw, cv2.LINE_AA)
+            cv2.line(overlay, tuple(pts[1]), tuple(pts[(1 + h) % len(pts)]), (30, 30, 240), lw, cv2.LINE_AA)
         counts["openings"] += 1
 
     # Blend overlay & draw anchor registration crosses

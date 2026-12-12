@@ -205,11 +205,51 @@ def test_render_dxf_and_15_gate_audit_across_scales(tmp_path: Path, scale: float
 
 def test_render_report_md_and_html_interactive_toolbar(tmp_path: Path):
     ir = make_comprehensive_test_ir()
-    md = render_report.render_markdown(ir)
-    html_s = render_report.render_html(ir, tmp_path)
+    ir["load_analysis"] = {
+        "summary": "现行荷载分项系数上调需重点复核",
+        "items": [{"category": "公共大厅", "original": "2.0 kN/m²", "current": "3.5 kN/m²", "risk": "high", "advice": "验算楼板承载力"}],
+    }
+    ir["seismic_assessment"] = {
+        "summary": "存在平面不规则",
+        "items": [{"dimension": "楼盖整体性", "status": "局部开洞", "code_check": "弹性膜验算", "risk": "medium", "action": "补强洞边暗梁"}],
+    }
+    ir["design_guidance"] = {
+        "executive_summary": "先检测后计算，严控新增恒载",
+        "field_investigation_checklist": [{"priority": "P0", "location": "2/A柱", "method": "回弹取芯", "ref_code": "DIFF-01", "impact": "核定柱实测强度"}],
+    }
+    xlsx_path = tmp_path / "member_rebar_tables.xlsx"
+    render_report.export_member_rebar_excel(ir, xlsx_path)
+    assert xlsx_path.is_file()
+
+    import openpyxl
+    wb = openpyxl.load_workbook(str(xlsx_path))
+    assert wb.sheetnames == ["梁编号配筋表", "板编号配筋表", "柱编号配筋表", "基础编号配筋表", "构件体量总览"]
+    assert [wb["梁编号配筋表"].cell(row=2, column=c).value for c in range(1, 8)] == [
+        "层数", "编号", "截面尺寸(b×h)", "上部纵筋", "下部纵筋", "箍筋", "腰筋 / 原位标注"
+    ]
+    assert [wb["板编号配筋表"].cell(row=2, column=c).value for c in range(1, 7)] == [
+        "层数", "编号", "类别 / 板厚", "底X / 负筋规格", "底Y / 支座类型", "伸出长度 / 板长(mm)"
+    ]
+    assert [wb["柱编号配筋表"].cell(row=2, column=c).value for c in range(1, 6)] == [
+        "层数", "编号", "截面尺寸(mm)", "全部纵筋", "箍筋"
+    ]
+    assert [wb["基础编号配筋表"].cell(row=2, column=c).value for c in range(1, 8)] == [
+        "层数", "编号", "基础类型", "截面 / 底面尺寸(mm)", "底板受力筋(X向)", "分布筋 / Y向配筋", "垫层与备注"
+    ]
+    beam_tags = [wb["梁编号配筋表"].cell(row=r, column=2).value for r in range(3, wb["梁编号配筋表"].max_row + 1)]
+    assert beam_tags == ["KL1", "KL2", "KL3"]
+    assert wb["柱编号配筋表"].max_row == 8  # title + header + 6 cols (KZ1..KZ6)
+
+    md = render_report.render_markdown(ir, xlsx_name=xlsx_path.name)
+    html_s = render_report.render_html(ir, tmp_path, xlsx_name=xlsx_path.name)
 
     assert "工程保真与安全警示" in md
     assert "1989 年前旧标号换算硬警示" in md
+    assert "荷载复核与抗震专项评估" in md
+    assert "荷载复核与抗震专项评估" in html_s
+    assert "原图楼板钢筋编号配筋校对对照表" not in md
+    assert "原图楼板钢筋编号配筋校对对照表" not in html_s
+    assert "member_rebar_tables.xlsx" in html_s
     assert "exportDecisionsJson" in html_s
     assert 'data-diff-code="DIFF-01"' in html_s
     assert "data-rev-code='REV-01'" in html_s or 'data-rev-code="REV-01"' in html_s

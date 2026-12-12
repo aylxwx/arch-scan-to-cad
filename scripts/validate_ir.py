@@ -23,7 +23,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from core.geom_engine import OPENING_SLAB_KINDS, resolve_pt
+from core.geom_engine import (
+    OPENING_SLAB_KINDS,
+    build_wings_map,
+    resolve_oblique_pt,
+    resolve_pt,
+    resolve_slab_polygon,
+)
 from core.ir_normalizer import normalize_ir, scan_lazy_placeholders
 from core.material_parser import DEPRECATED_REBAR_GRADES, RAW_UNICODE_REBAR_RE, VALID_REBAR_GRADES
 
@@ -65,6 +71,10 @@ ERROR_FIX_HINTS: dict[str, str] = {
     "BEAM_MISSING_REBAR": "存在未标缺页（missing_detail_ref）但完全缺少箍筋与纵筋的梁；请补齐原图实配钢筋，看不清处记为 UNKNOWN 并向用户确认。",
     "SLAB_MISSING_REBAR": "存在既无 bottom_x/bottom_y 又无全层 default_bottom_rebar 的现浇板；请补齐原图板底配筋。",
     "FLOOR_EMPTY_ELEMENTS": "sheet_modes 声明了出图类型（column/beam/slab），但对应构件列表为空；请补全该类构件或调整 sheet_modes。",
+    "SLAB_EDGE_UNSUPPORTED": "存在未落在梁或承重墙上的现浇板支承边或预制板支承端（结构布置未交圈）；请补齐缺失梁/墙，若为真实悬挑边请显式声明 free_edges。",
+    "SLAB_SLICED_BY_BEAM_OR_WALL": "检出内部梁或墙体直接贯穿楼板内部（疑似偷懒跨梁墙合并大板块）；请按内部梁/墙边界拆分为独立子板块。",
+    "SLAB_FULL_MISSING_NEG_BAR": "完整板图（slab_mode=full）模式下存在缺少上部支座负筋的支承边；请按相邻相同受力跨传抄对称负筋，或在次梁/墙支座补齐构造负筋（如 HPB235-8@200）。",
+    "SLAB_OVERLAP_COLLISION": "两块非开洞楼板在平面空间严重重叠（如斜翼板侵入正交主楼）；请核对斜翼原点/边界或去除重复板块。",
 }
 
 
@@ -219,6 +229,40 @@ def validate_ir(
             add(errors, "GRID_TOO_SMALL", fid, "X 向或 Y 向轴线少于 2 条，无法构成有效轴网")
             continue
 
+        # Build oblique wings map & validate wing closure / monotonicity
+        wings_map = build_wings_map(grid, x_map, y_map)
+        for wing in grid.get("oblique_wings") or []:
+            wid_w = str(wing.get("id", "?"))
+            u_ax = wing.get("u_axes") or []
+            v_ax = wing.get("v_axes") or []
+            if len(u_ax) < 2 or len(v_ax) < 2:
+                add(errors, "GRID_TOO_SMALL", f"{fid}/{wid_w}", f"斜翼 {wid_w} U/V 向轴线少于 2 条")
+                continue
+            u_lbls = [str(a["label"]) for a in u_ax if "label" in a]
+            v_lbls = [str(a["label"]) for a in v_ax if "label" in a]
+            if len(u_lbls) != len(set(u_lbls)) or len(v_lbls) != len(set(v_lbls)):
+                add(errors, "GRID_DUPLICATE_LABEL", f"{fid}/{wid_w}", f"斜翼 {wid_w} 存在重复轴号")
+            for w_ax_name, w_arr, w_tot_k in [("U", u_ax, "u_total_mm"), ("V", v_ax, "v_total_mm")]:
+                w_coords = [float(a["coord_mm"]) for a in w_arr]
+                if any(w_coords[i + 1] <= w_coords[i] for i in range(len(w_coords) - 1)):
+                    add(errors, "GRID_NON_MONOTONIC", f"{fid}/{wid_w}", f"斜翼 {wid_w} {w_ax_name} 向轴线未严格递增")
+                w_span = w_coords[-1] - w_coords[0]
+                w_decl = (wing.get("closure_check") or {}).get(w_tot_k)
+                if w_decl is not None:
+                    w_diff = abs(w_span - float(w_decl))
+                    if w_diff > 1e-3:
+                        add(errors, "GRID_CLOSURE_FAIL", f"{fid}/{wid_w}", f"斜翼 {wid_w} {w_ax_name} 向分轴距之和 ({w_span:.0f}mm) != 标注总尺寸 ({float(w_decl):.0f}mm)")
+                    else:
+                        add(info, "GRID_CLOSURE_OK", f"{fid}/{wid_w}", f"斜翼 {wid_w} {w_ax_name} 向轴网严格闭合，总长 {w_span:.0f}mm")
+
+        def _pt_valid(pt_obj: dict | None) -> bool:
+            if not isinstance(pt_obj, dict):
+                return False
+            if "wing" in pt_obj and pt_obj.get("wing") is not None:
+                wm = wings_map.get(str(pt_obj["wing"]))
+                return wm is not None and str(pt_obj.get("u")) in wm["u_map"] and str(pt_obj.get("v")) in wm["v_map"]
+            return str(pt_obj.get("x")) in x_map and str(pt_obj.get("y")) in y_map
+
         # Check monotonic coordinates & exact closure against declared totals
         for axis_name, axes_arr, total_key in [
             ("X", x_axes, "x_total_mm"),
@@ -245,8 +289,8 @@ def validate_ir(
         for col in fl.get("columns", []):
             cid = col.get("id", "?")
             pos = col.get("grid_pos", {})
-            if str(pos.get("x")) not in x_map or str(pos.get("y")) not in y_map:
-                add(errors, "COL_BAD_GRID", f"{fid}/{cid}", f"柱定位轴号不存在: ({pos.get('x')}, {pos.get('y')})")
+            if not _pt_valid(pos):
+                add(errors, "COL_BAD_GRID", f"{fid}/{cid}", f"柱定位轴号不存在: {pos}")
             sec = col.get("section", {})
             if sec.get("shape") == "circle":
                 diam = float(sec.get("diameter_mm", sec.get("d_mm", sec.get("b_mm", 0))))
@@ -274,8 +318,8 @@ def validate_ir(
             wid = wall.get("id", "?")
             sg, eg = wall.get("start_grid", {}), wall.get("end_grid", {})
             for pt_name, pt in [("起点", sg), ("终点", eg)]:
-                if str(pt.get("x")) not in x_map or str(pt.get("y")) not in y_map:
-                    add(errors, "WALL_BAD_GRID", f"{fid}/{wid}", f"墙{pt_name}轴号不存在: ({pt.get('x')}, {pt.get('y')})")
+                if not _pt_valid(pt):
+                    add(errors, "WALL_BAD_GRID", f"{fid}/{wid}", f"墙{pt_name}轴号不存在: {pt}")
             t = wall.get("thickness_mm", 0)
             if t not in {100, 120, 180, 200, 240, 250, 300, 360, 370, 490}:
                 add(warnings, "WALL_THICK_ODD", f"{fid}/{wid}", f"墙厚 {t}mm 非标准模数，请核实")
@@ -285,7 +329,7 @@ def validate_ir(
             bid = bm.get("id", "?")
             if bm.get("start_grid") and bm.get("end_grid"):
                 sg, eg = bm["start_grid"], bm["end_grid"]
-                if str(sg.get("x")) not in x_map or str(sg.get("y")) not in y_map or str(eg.get("x")) not in x_map or str(eg.get("y")) not in y_map:
+                if not _pt_valid(sg) or not _pt_valid(eg):
                     add(errors, "BEAM_BAD_GRID", f"{fid}/{bid}", f"斜梁/自由端点梁轴号无效: {sg} -> {eg}")
             else:
                 al = bm.get("axis_line", {})
@@ -344,9 +388,9 @@ def validate_ir(
             sup_polys = []
             for w in fl.get("walls", []):
                 sg, eg = w.get("start_grid", {}), w.get("end_grid", {})
-                if str(sg.get("x")) in x_map and str(sg.get("y")) in y_map and str(eg.get("x")) in x_map and str(eg.get("y")) in y_map:
-                    p0 = (x_map[str(sg["x"])] + float(sg.get("dx_mm", 0)), y_map[str(sg["y"])] + float(sg.get("dy_mm", 0)))
-                    p1 = (x_map[str(eg["x"])] + float(eg.get("dx_mm", 0)), y_map[str(eg["y"])] + float(eg.get("dy_mm", 0)))
+                if _pt_valid(sg) and _pt_valid(eg):
+                    p0 = resolve_pt(sg, x_map, y_map, wings_map=wings_map)
+                    p1 = resolve_pt(eg, x_map, y_map, wings_map=wings_map)
                     sp = _strip(p0, p1, float(w.get("thickness_mm", 240)) + 120, float(w.get("offset_mm", 0)))
                     if sp:
                         sup_polys.append(sp)
@@ -355,9 +399,9 @@ def validate_ir(
                     continue
                 if bm.get("start_grid") and bm.get("end_grid"):
                     sg, eg = bm["start_grid"], bm["end_grid"]
-                    if str(sg.get("x")) in x_map and str(sg.get("y")) in y_map and str(eg.get("x")) in x_map and str(eg.get("y")) in y_map:
-                        p0 = (x_map[str(sg["x"])] + float(sg.get("dx_mm", 0)), y_map[str(sg["y"])] + float(sg.get("dy_mm", 0)))
-                        p1 = (x_map[str(eg["x"])] + float(eg.get("dx_mm", 0)), y_map[str(eg["y"])] + float(eg.get("dy_mm", 0)))
+                    if _pt_valid(sg) and _pt_valid(eg):
+                        p0 = resolve_pt(sg, x_map, y_map, wings_map=wings_map)
+                        p1 = resolve_pt(eg, x_map, y_map, wings_map=wings_map)
                         sp = _strip(p0, p1, float(bm.get("centralized", {}).get("b_mm", 240)) + 120)
                         if sp:
                             sup_polys.append(sp)
@@ -381,15 +425,40 @@ def validate_ir(
         neg_bad = 0
         for sl in fl.get("slabs", []):
             sid = sl.get("id", "?")
-            bg = sl.get("boundary_grids", {})
+            bg = sl.get("boundary_grids") or {}
+            wb = sl.get("wing_boundary") or {}
+            ppts = sl.get("polygon_pts")
             xs, ys = bg.get("x", []), bg.get("y", [])
             bad_ref = False
-            if len(xs) != 2 or str(xs[0]) not in x_map or str(xs[1]) not in x_map:
-                add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"板 X 边界轴号缺失或不存在: {xs}")
-                bad_ref = True
-            if len(ys) != 2 or str(ys[0]) not in y_map or str(ys[1]) not in y_map:
-                add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"板 Y 边界轴号缺失或不存在: {ys}")
-                bad_ref = True
+            is_wing_slab = False
+            is_poly_slab = False
+            if ppts:
+                is_poly_slab = True
+                if not isinstance(ppts, list) or len(ppts) < 3:
+                    add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"多边形板 polygon_pts 至少需 3 个顶点: {ppts}")
+                    bad_ref = True
+                else:
+                    for pv in ppts:
+                        if isinstance(pv, dict) and not _pt_valid(pv):
+                            add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"多边形板顶点轴号不存在: {pv}")
+                            bad_ref = True
+            elif wb:
+                is_wing_slab = True
+                wm = wings_map.get(str(wb.get("wing", "")))
+                us, vs = wb.get("u", []), wb.get("v", [])
+                if wm is None or len(us) != 2 or str(us[0]) not in wm["u_map"] or str(us[1]) not in wm["u_map"]:
+                    add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"斜翼板 U 边界轴号缺失或不存在: {wb}")
+                    bad_ref = True
+                if wm is None or len(vs) != 2 or str(vs[0]) not in wm["v_map"] or str(vs[1]) not in wm["v_map"]:
+                    add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"斜翼板 V 边界轴号缺失或不存在: {wb}")
+                    bad_ref = True
+            else:
+                if len(xs) != 2 or str(xs[0]) not in x_map or str(xs[1]) not in x_map:
+                    add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"板 X 边界轴号缺失或不存在: {xs}")
+                    bad_ref = True
+                if len(ys) != 2 or str(ys[0]) not in y_map or str(ys[1]) not in y_map:
+                    add(errors, "SLAB_BAD_GRID", f"{fid}/{sid}", f"板 Y 边界轴号缺失或不存在: {ys}")
+                    bad_ref = True
             sl_kind = str(sl.get("kind") or "cast_in_place")
             if sl_kind == "cast_in_place":
                 th = sl.get("thickness_mm", 0)
@@ -401,31 +470,57 @@ def validate_ir(
                 _check_rebar_str(sl.get("top_x"), f"{fid}/{sid}/top_x")
                 _check_rebar_str(sl.get("top_y"), f"{fid}/{sid}/top_y")
                 for nb in sl.get("negative_bars", []):
-                    if nb.get("edge") not in ("left", "right", "top", "bottom") or not nb.get("spec"):
+                    has_e = (nb.get("edge") in ("left", "right", "top", "bottom")) or (nb.get("edge_idx") is not None)
+                    if (not has_e) or not nb.get("spec"):
                         add(errors, "SLAB_BAD_NEG_BAR", f"{fid}/{sid}/neg_bar", f"负筋缺少合法 edge 或 spec: {nb}")
                         neg_bad += 1
                     _check_rebar_str(nb.get("spec"), f"{fid}/{sid}/neg_bar")
-                if sup_union is not None and (not bad_ref) and len(xs) == 2 and len(ys) == 2:
-                    x0 = x_map[str(xs[0])] + float(bg.get("dx0_mm", 0))
-                    x1 = x_map[str(xs[1])] + float(bg.get("dx1_mm", 0))
-                    y0 = y_map[str(ys[0])] + float(bg.get("dy0_mm", 0))
-                    y1 = y_map[str(ys[1])] + float(bg.get("dy1_mm", 0))
-                    if x0 > x1: x0, x1 = x1, x0
-                    if y0 > y1: y0, y1 = y1, y0
-                    for nb in sl.get("negative_bars", []):
-                        e = nb.get("edge")
-                        if e not in ("left", "right", "top", "bottom"):
-                            continue
-                        bm_off = float(nb.get("beam_offset_mm", 0.0))
-                        if e in ("left", "right"):
-                            py = (y0 + float(nb["pos_mm"])) if ("pos_mm" in nb) else (y0 + (y1 - y0) * float(nb.get("pos_frac", 0.5)))
-                            pt = Point((x0 if e == "left" else x1) + bm_off, py)
-                        else:
-                            px = (x0 + float(nb["pos_mm"])) if ("pos_mm" in nb) else (x0 + (x1 - x0) * float(nb.get("pos_frac", 0.5)))
-                            pt = Point(px, (y1 if e == "top" else y0) + bm_off)
-                        if sup_union.distance(pt) > 80.0:
-                            neg_bad += 1
-                            add(errors, "SLAB_FLOATING_NEG_BAR", f"{fid}/{sid}", f"板支座负筋 {nb.get('orig_tag','')} 落于无墙无梁空区 ({pt.x:.0f},{pt.y:.0f})")
+                if sup_union is not None and (not bad_ref) and not is_poly_slab:
+                    if is_wing_slab:
+                        wm = wings_map[str(wb["wing"])]
+                        u0 = wm["u_map"][str(wb["u"][0])] + float(wb.get("du0_mm", 0))
+                        u1 = wm["u_map"][str(wb["u"][1])] + float(wb.get("du1_mm", 0))
+                        v0 = wm["v_map"][str(wb["v"][0])] + float(wb.get("dv0_mm", 0))
+                        v1 = wm["v_map"][str(wb["v"][1])] + float(wb.get("dv1_mm", 0))
+                        if u0 > u1: u0, u1 = u1, u0
+                        if v0 > v1: v0, v1 = v1, v0
+                        for nb in sl.get("negative_bars", []):
+                            e = nb.get("edge")
+                            if e not in ("left", "right", "top", "bottom"):
+                                continue
+                            bm_off = float(nb.get("beam_offset_mm", 0.0))
+                            if e in ("left", "right"):
+                                pv = (v0 + float(nb["pos_mm"])) if ("pos_mm" in nb) else (v0 + (v1 - v0) * float(nb.get("pos_frac", 0.5)))
+                                pu = (u0 if e == "left" else u1) + bm_off
+                            else:
+                                pu = (u0 + float(nb["pos_mm"])) if ("pos_mm" in nb) else (u0 + (u1 - u0) * float(nb.get("pos_frac", 0.5)))
+                                pv = (v1 if e == "top" else v0) + bm_off
+                            wx, wy = resolve_oblique_pt(wm["origin_xy"], wm["angle_deg"], pu, pv)
+                            pt = Point(wx, wy)
+                            if sup_union.distance(pt) > 80.0:
+                                neg_bad += 1
+                                add(errors, "SLAB_FLOATING_NEG_BAR", f"{fid}/{sid}", f"斜翼板支座负筋 {nb.get('orig_tag','')} 落于无墙无梁空区 ({pt.x:.0f},{pt.y:.0f})")
+                    elif len(xs) == 2 and len(ys) == 2:
+                        x0 = x_map[str(xs[0])] + float(bg.get("dx0_mm", 0))
+                        x1 = x_map[str(xs[1])] + float(bg.get("dx1_mm", 0))
+                        y0 = y_map[str(ys[0])] + float(bg.get("dy0_mm", 0))
+                        y1 = y_map[str(ys[1])] + float(bg.get("dy1_mm", 0))
+                        if x0 > x1: x0, x1 = x1, x0
+                        if y0 > y1: y0, y1 = y1, y0
+                        for nb in sl.get("negative_bars", []):
+                            e = nb.get("edge")
+                            if e not in ("left", "right", "top", "bottom"):
+                                continue
+                            bm_off = float(nb.get("beam_offset_mm", 0.0))
+                            if e in ("left", "right"):
+                                py = (y0 + float(nb["pos_mm"])) if ("pos_mm" in nb) else (y0 + (y1 - y0) * float(nb.get("pos_frac", 0.5)))
+                                pt = Point((x0 if e == "left" else x1) + bm_off, py)
+                            else:
+                                px = (x0 + float(nb["pos_mm"])) if ("pos_mm" in nb) else (x0 + (x1 - x0) * float(nb.get("pos_frac", 0.5)))
+                                pt = Point(px, (y1 if e == "top" else y0) + bm_off)
+                            if sup_union.distance(pt) > 80.0:
+                                neg_bad += 1
+                                add(errors, "SLAB_FLOATING_NEG_BAR", f"{fid}/{sid}", f"板支座负筋 {nb.get('orig_tag','')} 落于无墙无梁空区 ({pt.x:.0f},{pt.y:.0f})")
         for cb in fl.get("cross_slab_bars", []):
             _check_rebar_str(cb.get("spec"), f"{fid}/cross_slab_bar")
             ori_c = cb.get("orientation", "horizontal")
@@ -554,8 +649,8 @@ def validate_ir(
         for sf in fl.get("strip_footings", []):
             sfid = sf.get("id", sf.get("tag", "?"))
             for pt_name, pt in [("起点", sf.get("start_grid", {})), ("终点", sf.get("end_grid", {}))]:
-                if str(pt.get("x")) not in x_map or str(pt.get("y")) not in y_map:
-                    add(errors, "FND_STRIP_BAD_GRID", f"{fid}/{sfid}", f"条基{pt_name}轴号不存在: ({pt.get('x')}, {pt.get('y')})")
+                if not _pt_valid(pt):
+                    add(errors, "FND_STRIP_BAD_GRID", f"{fid}/{sfid}", f"条基{pt_name}轴号不存在: {pt}")
                     fnd_bad += 1
             if sf.get("width_mm") is None:
                 add(errors, "FND_STRIP_BAD_GRID", f"{fid}/{sfid}", "条基缺少必填字段 width_mm")
@@ -570,8 +665,8 @@ def validate_ir(
         for iso in fl.get("isolated_footings", []):
             iid = iso.get("id", "?")
             pos = iso.get("grid_pos", {})
-            if str(pos.get("x")) not in x_map or str(pos.get("y")) not in y_map:
-                add(errors, "FND_ISO_BAD_GRID", f"{fid}/{iid}", f"独基定位轴号不存在: ({pos.get('x')}, {pos.get('y')})")
+            if not _pt_valid(pos):
+                add(errors, "FND_ISO_BAD_GRID", f"{fid}/{iid}", f"独基定位轴号不存在: {pos}")
                 fnd_bad += 1
             if not iso.get("id") or iso.get("bx_mm") is None or iso.get("by_mm") is None:
                 add(errors, "FND_ISO_BAD_GRID", f"{fid}/{iid}", "独基缺少必填字段 id / bx_mm / by_mm")
@@ -717,6 +812,7 @@ def validate_ir(
                 continue
             x_map = {str(a["label"]): float(a["coord_mm"]) for a in x_axes if "label" in a and "coord_mm" in a}
             y_map = {str(a["label"]): float(a["coord_mm"]) for a in y_axes if "label" in a and "coord_mm" in a}
+            w_map = build_wings_map(grid, x_map, y_map)
             modes = [str(m).lower() for m in (fl.get("sheet_modes") or [])]
             cols = fl.get("columns") or []
             walls = fl.get("walls") or []
@@ -766,40 +862,78 @@ def validate_ir(
                 if no_rb_slabs:
                     add(comp_bucket, "SLAB_MISSING_REBAR", fid, f"有 {len(no_rb_slabs)} 块现浇板缺少板底配筋且无全层默认底筋: {', '.join(no_rb_slabs[:12])}")
 
-            # Collect beam + wall skeleton lines for orphan column & slab coverage checks
+            # Collect beam + wall skeleton lines + strips for orphan column, slab coverage, closure & slicer checks
             skel_lines = []
+            skel_named = []
             skel_pts = []
+            comp_sup_polys = []
             for bm in beams:
+                if bm.get("separate_subplan"):
+                    continue
+                bw = float((bm.get("centralized") or {}).get("b_mm", 240.0) or 240.0)
                 if bm.get("start_grid") and bm.get("end_grid"):
                     try:
-                        p0 = resolve_pt(bm["start_grid"], x_map, y_map)
-                        p1 = resolve_pt(bm["end_grid"], x_map, y_map)
-                        skel_lines.append(_LS([p0, p1]))
-                        skel_pts.extend([p0, p1])
+                        p0 = resolve_pt(bm["start_grid"], x_map, y_map, wings_map=w_map)
+                        p1 = resolve_pt(bm["end_grid"], x_map, y_map, wings_map=w_map)
+                        ls = _LS([p0, p1])
+                        if ls.length >= 10.0:
+                            skel_lines.append(ls)
+                            skel_named.append((str(bm.get("id", "?")), ls))
+                            skel_pts.extend([p0, p1])
+                            comp_sup_polys.append(ls.buffer(bw * 0.5 + 80.0, cap_style=2))
                     except Exception:
                         pass
                 elif bm.get("axis_line"):
                     al = bm["axis_line"]
                     try:
                         off = float(al.get("offset_mm", 0.0))
+                        es = float(al.get("extend_start_mm", 0.0))
+                        ee = float(al.get("extend_end_mm", 0.0))
                         if str(al.get("type")) == "horizontal":
                             yv = y_map[str(al["axis"])] + off
-                            p0, p1 = (x_map[str(al["from"])], yv), (x_map[str(al["to"])], yv)
+                            x_a, x_b = x_map[str(al["from"])], x_map[str(al["to"])]
+                            if x_a <= x_b:
+                                p0, p1 = (x_a - es, yv), (x_b + ee, yv)
+                            else:
+                                p0, p1 = (x_a + es, yv), (x_b - ee, yv)
                         else:
                             xv = x_map[str(al["axis"])] + off
-                            p0, p1 = (xv, y_map[str(al["from"])]), (xv, y_map[str(al["to"])])
-                        skel_lines.append(_LS([p0, p1]))
-                        skel_pts.extend([p0, p1])
+                            y_a, y_b = y_map[str(al["from"])], y_map[str(al["to"])]
+                            if y_a <= y_b:
+                                p0, p1 = (xv, y_a - es), (xv, y_b + ee)
+                            else:
+                                p0, p1 = (xv, y_a + es), (xv, y_b - ee)
+                        ls = _LS([p0, p1])
+                        if ls.length >= 10.0:
+                            skel_lines.append(ls)
+                            skel_named.append((str(bm.get("id", "?")), ls))
+                            skel_pts.extend([p0, p1])
+                            comp_sup_polys.append(ls.buffer(bw * 0.5 + 80.0, cap_style=2))
                     except Exception:
                         pass
             for wl in walls:
                 try:
-                    p0 = resolve_pt(wl["start_grid"], x_map, y_map)
-                    p1 = resolve_pt(wl["end_grid"], x_map, y_map)
-                    skel_lines.append(_LS([p0, p1]))
-                    skel_pts.extend([p0, p1])
+                    p0 = resolve_pt(wl["start_grid"], x_map, y_map, wings_map=w_map)
+                    p1 = resolve_pt(wl["end_grid"], x_map, y_map, wings_map=w_map)
+                    wth = float(wl.get("thickness_mm", 240.0) or 240.0)
+                    woff = float(wl.get("offset_mm", 0.0) or 0.0)
+                    ls_raw = _LS([p0, p1])
+                    if ls_raw.length >= 10.0:
+                        if abs(woff) > 1e-3:
+                            dxw, dyw = p1[0] - p0[0], p1[1] - p0[1]
+                            Lw = (dxw * dxw + dyw * dyw) ** 0.5
+                            nxw, nyw = -dyw / Lw, dxw / Lw
+                            sxw, syw = ((0.0, 1.0) if abs(dxw) >= abs(dyw) else (1.0, 0.0)) if not (abs(dxw) > 1.0 and abs(dyw) > 1.0) else (nxw, nyw)
+                            ls = _LS([(p0[0] + sxw * woff, p0[1] + syw * woff), (p1[0] + sxw * woff, p1[1] + syw * woff)])
+                        else:
+                            ls = ls_raw
+                        skel_lines.append(ls)
+                        skel_named.append((str(wl.get("id", "?")), ls))
+                        skel_pts.extend(list(ls.coords))
+                        comp_sup_polys.append(ls.buffer(wth * 0.5 + 80.0, cap_style=2))
                 except Exception:
                     pass
+            sup_union_comp = _uu(comp_sup_polys) if comp_sup_polys else None
 
             # Orphan frame columns without any connected beam/wall
             orphan_cols: list[str] = []
@@ -809,18 +943,31 @@ def validate_ir(
             ]
             for c in cols:
                 try:
-                    skel_pts.append(resolve_pt(c["grid_pos"], x_map, y_map))
+                    skel_pts.append(resolve_pt(c["grid_pos"], x_map, y_map, wings_map=w_map))
                 except Exception:
                     pass
             if ("beam" in modes or beams) and frame_cols and skel_lines:
                 skel_u = _uu(skel_lines)
+                missing_detail_polys = []
+                for sl in slabs:
+                    if str(sl.get("opening_style", "")).lower() == "missing_detail":
+                        try:
+                            mp = resolve_slab_polygon(sl, x_map, y_map, wings_map=w_map)
+                            if mp is not None and not mp.is_empty:
+                                missing_detail_polys.append(mp.buffer(200.0))
+                        except Exception:
+                            pass
+                missing_detail_u = _uu(missing_detail_polys) if missing_detail_polys else None
                 for c in frame_cols:
                     try:
-                        cx, cy = resolve_pt(c["grid_pos"], x_map, y_map)
+                        cx, cy = resolve_pt(c["grid_pos"], x_map, y_map, wings_map=w_map)
+                        cpt = _Pt(cx, cy)
+                        if missing_detail_u is not None and missing_detail_u.contains(cpt):
+                            continue
                         sec = c.get("section") or {}
                         reach = max(float(sec.get("b_mm") or sec.get("diameter_mm") or 500.0), float(sec.get("h_mm") or sec.get("diameter_mm") or 500.0)) * 0.75 + 300.0
-                        if skel_u.distance(_Pt(cx, cy)) > reach:
-                            orphan_cols.append(f"{c.get('id', '?')}@{c['grid_pos'].get('x')}/{c['grid_pos'].get('y')}")
+                        if skel_u.distance(cpt) > reach:
+                            orphan_cols.append(f"{c.get('id', '?')}@{c['grid_pos'].get('x') or c['grid_pos'].get('u')}/{c['grid_pos'].get('y') or c['grid_pos'].get('v')}")
                     except Exception:
                         pass
                 if len(orphan_cols) >= 2 and (len(orphan_cols) / max(1, len(frame_cols))) > 0.10:
@@ -837,16 +984,12 @@ def validate_ir(
             if ("slab" in modes or not modes) and slabs and not is_partial:
                 slab_boxes = []
                 for sl in slabs:
-                    bg = sl.get("boundary_grids") or {}
-                    gx = bg.get("x") or []
-                    gy = bg.get("y") or []
-                    if len(gx) == 2 and len(gy) == 2 and str(gx[0]) in x_map and str(gx[1]) in x_map and str(gy[0]) in y_map and str(gy[1]) in y_map:
-                        sx0 = x_map[str(gx[0])] + float(bg.get("dx0_mm", 0.0))
-                        sx1 = x_map[str(gx[1])] + float(bg.get("dx1_mm", 0.0))
-                        sy0 = y_map[str(gy[0])] + float(bg.get("dy0_mm", 0.0))
-                        sy1 = y_map[str(gy[1])] + float(bg.get("dy1_mm", 0.0))
-                        if abs(sx1 - sx0) > 10 and abs(sy1 - sy0) > 10:
-                            slab_boxes.append(_sbox(min(sx0, sx1), min(sy0, sy1), max(sx0, sx1), max(sy0, sy1)))
+                    try:
+                        spoly = resolve_slab_polygon(sl, x_map, y_map, wings_map=w_map)
+                        if spoly is not None and not spoly.is_empty:
+                            slab_boxes.append(spoly)
+                    except Exception:
+                        pass
                 if slab_boxes:
                     slabs_u = _uu(slab_boxes)
                     # Prefer true closed beam/wall structural footprint (handles L-wings & roof penthouses cleanly!)
@@ -883,6 +1026,207 @@ def validate_ir(
                                 f"本层楼板（含开洞/扶梯/预制板）覆盖率为 {slab_cov_pct}% (<85%){bay_hint}",
                             )
 
+            # Structural closure (unsupported edges), sliced mega-slabs, overlap collisions, and full neg bars
+            unsup_edges: list[str] = []
+            sliced_slabs: list[str] = []
+            missing_neg_edges: list[str] = []
+            overlap_collisions: list[str] = []
+
+            if ("slab" in modes or not modes) and slabs:
+                non_open_polys: list[tuple[str, _Poly]] = []
+                slab_edges_by_id: dict[str, list[tuple[str, _LS]]] = {}
+                all_top_bars: list[tuple[_LS, float, float, bool, str]] = []
+
+                def _slab_edge_list(sl_obj: dict) -> list[tuple[str, _LS, bool]]:
+                    """Return [(edge_name, LineString, is_free)] for rect, oblique wing, or polygon slab."""
+                    sk_l = str(sl_obj.get("kind", "cast_in_place")).lower()
+                    free_names = {str(e).lower() for e in (sl_obj.get("free_edges") or [])}
+                    free_idxs = {int(i) for i in (sl_obj.get("free_edge_indices") or [])}
+                    if sl_obj.get("polygon_pts"):
+                        sp = resolve_slab_polygon(sl_obj, x_map, y_map, wings_map=w_map)
+                        if sp is None or sp.is_empty:
+                            return []
+                        coords = list(sp.exterior.coords)[:-1]
+                        out_edges: list[tuple[str, _LS, bool]] = []
+                        n_c = len(coords)
+                        for idx_e in range(n_c):
+                            pa, pb = coords[idx_e], coords[(idx_e + 1) % n_c]
+                            seg_e = _LS([pa, pb])
+                            if seg_e.length >= 400.0:
+                                out_edges.append((f"e{idx_e}", seg_e, idx_e in free_idxs))
+                        return out_edges
+                    wb = sl_obj.get("wing_boundary")
+                    if wb and str(wb.get("wing")) in w_map:
+                        wm = w_map[str(wb["wing"])]
+                        u0 = wm["u_map"][str(wb["u"][0])] + float(wb.get("du0_mm", 0.0))
+                        u1 = wm["u_map"][str(wb["u"][1])] + float(wb.get("du1_mm", 0.0))
+                        v0 = wm["v_map"][str(wb["v"][0])] + float(wb.get("dv0_mm", 0.0))
+                        v1 = wm["v_map"][str(wb["v"][1])] + float(wb.get("dv1_mm", 0.0))
+                        if u0 > u1: u0, u1 = u1, u0
+                        if v0 > v1: v0, v1 = v1, v0
+                        p00 = resolve_oblique_pt(wm["origin_xy"], wm["angle_deg"], u0, v0)
+                        p10 = resolve_oblique_pt(wm["origin_xy"], wm["angle_deg"], u1, v0)
+                        p11 = resolve_oblique_pt(wm["origin_xy"], wm["angle_deg"], u1, v1)
+                        p01 = resolve_oblique_pt(wm["origin_xy"], wm["angle_deg"], u0, v1)
+                    else:
+                        bg = sl_obj.get("boundary_grids") or {}
+                        xs_b, ys_b = bg.get("x") or [], bg.get("y") or []
+                        if len(xs_b) != 2 or len(ys_b) != 2 or str(xs_b[0]) not in x_map or str(xs_b[1]) not in x_map or str(ys_b[0]) not in y_map or str(ys_b[1]) not in y_map:
+                            return []
+                        sx0 = x_map[str(xs_b[0])] + float(bg.get("dx0_mm", 0.0))
+                        sx1 = x_map[str(xs_b[1])] + float(bg.get("dx1_mm", 0.0))
+                        sy0 = y_map[str(ys_b[0])] + float(bg.get("dy0_mm", 0.0))
+                        sy1 = y_map[str(ys_b[1])] + float(bg.get("dy1_mm", 0.0))
+                        if sx0 > sx1: sx0, sx1 = sx1, sx0
+                        if sy0 > sy1: sy0, sy1 = sy1, sy0
+                        p00, p10, p11, p01 = (sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)
+                    raw_edges = [
+                        ("left", _LS([p00, p01])),
+                        ("right", _LS([p10, p11])),
+                        ("bottom", _LS([p00, p10])),
+                        ("top", _LS([p01, p11])),
+                    ]
+                    if sk_l == "precast_ykb":
+                        sdir = str(sl_obj.get("span_dir", "x")).lower()
+                        keep = {"left", "right"} if sdir == "x" else {"bottom", "top"}
+                        return [(en, sg, False) for en, sg in raw_edges if en in keep]
+                    return [(en, sg, en in free_names) for en, sg in raw_edges]
+
+                for idx_s, sl in enumerate(slabs):
+                    sid = str(sl.get("id") or f"SLAB_{idx_s + 1}")
+                    sk = str(sl.get("kind", "cast_in_place")).lower()
+                    spoly = None
+                    try:
+                        spoly = resolve_slab_polygon(sl, x_map, y_map, wings_map=w_map)
+                    except Exception:
+                        spoly = None
+                    if sk in ("cast_in_place", "precast_ykb") and spoly is not None and not spoly.is_empty:
+                        non_open_polys.append((sid, spoly))
+                        if not is_partial and skel_named:
+                            inner = spoly.buffer(-250.0)
+                            if not inner.is_empty and inner.area > 1e4:
+                                for b_id, c_ln in skel_named:
+                                    if c_ln.intersection(inner).length > 500.0:
+                                        sliced_slabs.append(f"{sid}<-{b_id}")
+
+                    elist = _slab_edge_list(sl)
+                    if not is_partial and sup_union_comp is not None and sk in ("cast_in_place", "precast_ykb"):
+                        if not (sk == "cast_in_place" and sl.get("is_cantilever")):
+                            ok_edges: list[tuple[str, _LS]] = []
+                            for en, sg, is_free in elist:
+                                if is_free or sg.length < 400.0:
+                                    continue
+                                misses = sum(1 for frac in (0.25, 0.50, 0.75) if sup_union_comp.distance(sg.interpolate(frac, normalized=True)) > 150.0)
+                                if misses >= 2:
+                                    tag_ykb = "(YKB)" if sk == "precast_ykb" else ""
+                                    unsup_edges.append(f"{sid}:{en}{tag_ykb}")
+                                else:
+                                    ok_edges.append((en, sg))
+                            if sk == "cast_in_place":
+                                slab_edges_by_id[sid] = ok_edges
+
+                    if sk == "cast_in_place" and spoly is not None and not spoly.is_empty:
+                        rp_in = spoly.representative_point()
+                        edge_map = {en: sg for en, sg, _ in elist}
+                        for nb in (sl.get("negative_bars") or []):
+                            nb_e = str(nb.get("edge", "")).lower()
+                            eidx = nb.get("edge_idx")
+                            sel_sg = None
+                            if eidx is not None and f"e{int(eidx)}" in edge_map:
+                                sel_sg = edge_map[f"e{int(eidx)}"]
+                            elif nb_e in edge_map:
+                                sel_sg = edge_map[nb_e]
+                            elif sl.get("polygon_pts") and elist:
+                                # Pick polygon edge closest to bbox side
+                                bx0, by0, bx1, by1 = spoly.bounds
+                                if nb_e == "left":
+                                    sel_sg = min((sg for _, sg, _ in elist), key=lambda s: s.centroid.x - bx0)
+                                elif nb_e == "right":
+                                    sel_sg = min((sg for _, sg, _ in elist), key=lambda s: bx1 - s.centroid.x)
+                                elif nb_e == "bottom":
+                                    sel_sg = min((sg for _, sg, _ in elist), key=lambda s: s.centroid.y - by0)
+                                elif nb_e == "top":
+                                    sel_sg = min((sg for _, sg, _ in elist), key=lambda s: by1 - s.centroid.y)
+                            if sel_sg is None or sel_sg.length < 10.0:
+                                continue
+                            c0, c1 = list(sel_sg.coords)[0], list(sel_sg.coords)[-1]
+                            edx, edy = c1[0] - c0[0], c1[1] - c0[1]
+                            eL = (edx * edx + edy * edy) ** 0.5
+                            if eL < 1e-3:
+                                continue
+                            tx, ty = edx / eL, edy / eL
+                            inx, iny = -ty, tx
+                            anc = sel_sg.interpolate(float(nb.get("pos_frac", 0.5)), normalized=True)
+                            if (rp_in.x - anc.x) * inx + (rp_in.y - anc.y) * iny < 0.0:
+                                inx, iny = -inx, -iny
+                            bm_off = float(nb.get("beam_offset_mm", 0.0))
+                            ax, ay = anc.x - inx * bm_off, anc.y - iny * bm_off
+                            is_int = str(nb.get("support_type", "interior")).lower() != "exterior"
+                            l_span = max(350.0, float(nb.get("left_mm") or nb.get("len_mm") or 700.0))
+                            r_span = max(350.0, float(nb.get("right_mm") or nb.get("len_mm") or 700.0))
+                            p_a = (ax - inx * (l_span if is_int else 0.0), ay - iny * (l_span if is_int else 0.0))
+                            p_b = (ax + inx * (r_span if is_int else l_span), ay + iny * (r_span if is_int else l_span))
+                            all_top_bars.append((_LS([p_a, p_b]), inx, iny, is_int, sid))
+
+                for cb in (fl.get("cross_slab_bars") or []):
+                    ori_c = str(cb.get("orientation", "horizontal")).lower()
+                    try:
+                        if ori_c == "horizontal":
+                            p_a = (x_map[str(cb["from_x"])] + float(cb.get("dx1_mm", 0.0)), y_map[str(cb["y_axis"])] + float(cb.get("dy_mm", 0.0)))
+                            p_b = (x_map[str(cb["to_x"])] + float(cb.get("dx2_mm", 0.0)), y_map[str(cb["y_axis"])] + float(cb.get("dy_mm", 0.0)))
+                            all_top_bars.append((_LS([p_a, p_b]), 1.0, 0.0, True, "__CROSS__"))
+                        else:
+                            p_a = (x_map[str(cb["x_axis"])] + float(cb.get("dx_mm", 0.0)), y_map[str(cb["from_y"])] + float(cb.get("dy1_mm", 0.0)))
+                            p_b = (x_map[str(cb["x_axis"])] + float(cb.get("dx_mm", 0.0)), y_map[str(cb["to_y"])] + float(cb.get("dy2_mm", 0.0)))
+                            all_top_bars.append((_LS([p_a, p_b]), 0.0, 1.0, True, "__CROSS__"))
+                    except Exception:
+                        pass
+
+                for i_p in range(len(non_open_polys)):
+                    sid_a, poly_a = non_open_polys[i_p]
+                    for j_p in range(i_p + 1, len(non_open_polys)):
+                        sid_b, poly_b = non_open_polys[j_p]
+                        inter_a = poly_a.intersection(poly_b).area
+                        if inter_a > 5e5:
+                            overlap_collisions.append(f"{sid_a}<->{sid_b}({inter_a/1e6:.2f}m2)")
+
+                is_full_slab_mode = str(meta.get("slab_mode", "")).lower() == "full"
+                if is_full_slab_mode and not is_partial:
+                    for sl in slabs:
+                        if str(sl.get("kind", "cast_in_place")).lower() != "cast_in_place" or sl.get("is_cantilever"):
+                            continue
+                        sid = str(sl.get("id") or "?")
+                        has_top_x = bool(sl.get("top_x") or sl.get("double_layer"))
+                        has_top_y = bool(sl.get("top_y") or sl.get("double_layer"))
+                        for en, sg in slab_edges_by_id.get(sid, []):
+                            if en in ("left", "right") and has_top_x:
+                                continue
+                            if en in ("top", "bottom") and has_top_y:
+                                continue
+                            if sg.length < 400.0:
+                                continue
+                            c0, c1 = list(sg.coords)[0], list(sg.coords)[-1]
+                            eL = sg.length
+                            tx, ty = (c1[0] - c0[0]) / eL, (c1[1] - c0[1]) / eL
+                            covered = False
+                            for b_seg, bux, buy, b_int, b_own in all_top_bars:
+                                if b_own != sid and not b_int:
+                                    continue
+                                if abs(tx * bux + ty * buy) < 0.35 and b_seg.distance(sg) <= 180.0:
+                                    covered = True
+                                    break
+                            if not covered:
+                                missing_neg_edges.append(f"{sid}:{en}")
+
+                if overlap_collisions:
+                    add(errors, "SLAB_OVERLAP_COLLISION", fid, f"检出 {len(overlap_collisions)} 处非开洞楼板严重重叠: {', '.join(overlap_collisions[:10])}")
+                if not is_partial and sliced_slabs:
+                    add(comp_bucket, "SLAB_SLICED_BY_BEAM_OR_WALL", fid, f"检出 {len(sliced_slabs)} 处内部梁/墙直接贯穿楼板（疑似跨梁墙合并大板块）: {', '.join(sliced_slabs[:12])}")
+                if not is_partial and unsup_edges:
+                    add(comp_bucket, "SLAB_EDGE_UNSUPPORTED", fid, f"检出 {len(unsup_edges)} 条板边未落在梁或承重墙上（结构布置未交圈）: {', '.join(unsup_edges[:12])}")
+                if not is_partial and missing_neg_edges:
+                    add(comp_bucket, "SLAB_FULL_MISSING_NEG_BAR", fid, f"完整板图下检出 {len(missing_neg_edges)} 条现浇板支承边缺少上部负筋: {', '.join(missing_neg_edges[:12])}")
+
             completeness_metrics.append({
                 "floor_id": fid,
                 "columns": len(cols),
@@ -891,6 +1235,10 @@ def validate_ir(
                 "slabs": len(slabs),
                 "orphan_columns": len(orphan_cols),
                 "slab_coverage_pct": slab_cov_pct,
+                "unsup_edges": len(unsup_edges),
+                "sliced_slabs": len(sliced_slabs),
+                "missing_neg_edges": len(missing_neg_edges),
+                "overlap_collisions": len(overlap_collisions),
                 "missing_bays": missing_bays[:20],
             })
     except Exception:

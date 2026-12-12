@@ -239,7 +239,7 @@ def test_two_phase_hard_gated_workflow_and_csv_shards_end_to_end(tmp_path: Path)
     slabs_csv = tmp_path / "slabs.csv"
     slabs_csv.write_text(
         "id,kind,x0,x1,y0,y1,h_mm,elev_off_m,bot_x,bot_y,top_x,top_y,free_edges,neg_bars,doubt\n"
-        'B1,cast_in_place,1,2,A,B,120,0,HPB235-8@150,HPB235-8@150,,,,"left:ext:HPB235-10@150:700;right:ext:HPB235-10@150:700",\n',
+        'B1,cast_in_place,1,2,A,B,120,0,HPB235-8@150,HPB235-8@150,,,,"left:ext:HPB235-10@150:700;right:ext:HPB235-10@150:700;top:ext:HPB235-10@150:700;bottom:ext:HPB235-10@150:700",\n',
         encoding="utf-8",
     )
     assert _run_py("cad_workflow.py", "add-shard", "--work-dir", str(work), "--floor", "F02", "--category", "slabs", "--tile", "T_r1c1", "--file", str(slabs_csv)).returncode == 0
@@ -279,6 +279,72 @@ def test_two_phase_hard_gated_workflow_and_csv_shards_end_to_end(tmp_path: Path)
     assert r_ren.returncode == 0, r_ren.stderr
     aud = audit_dxf.audit_dxf(str(out_dxf), scale=100.0)
     assert aud["passed"] is True, f"Assembled DXF audit failed: {aud['failures']}"
+
+
+def test_structural_closure_and_full_neg_bars_gates():
+    base_ir = {
+        "project_meta": {"project_name": "结构交圈与完整负筋门禁测试", "slab_mode": "full"},
+        "materials": {"rebar": [{"symbol_in_orig": "Φ", "tssd_code": "%%130", "original_grade": "HPB235", "fy_mpa": 210}]},
+        "floors": [
+            {
+                "floor_id": "F02",
+                "name": "二层结构平面",
+                "sheet_modes": ["beam", "slab"],
+                "grid": {
+                    "x_axes": [{"label": "1", "coord_mm": 0}, {"label": "2", "coord_mm": 4000}, {"label": "3", "coord_mm": 8000}],
+                    "y_axes": [{"label": "A", "coord_mm": 0}, {"label": "B", "coord_mm": 4000}],
+                },
+                "beams": [
+                    {"id": "L1", "axis_line": {"type": "horizontal", "axis": "A", "from": "1", "to": "3"}, "centralized": {"b_mm": 250, "h_mm": 400, "top_continuous": "2HPB235-12"}},
+                    {"id": "L2", "axis_line": {"type": "horizontal", "axis": "B", "from": "1", "to": "3"}, "centralized": {"b_mm": 250, "h_mm": 400, "top_continuous": "2HPB235-12"}},
+                    {"id": "L3", "axis_line": {"type": "vertical", "axis": "1", "from": "A", "to": "B"}, "centralized": {"b_mm": 250, "h_mm": 400, "top_continuous": "2HPB235-12"}},
+                    {"id": "L4_MID", "axis_line": {"type": "vertical", "axis": "2", "from": "A", "to": "B"}, "centralized": {"b_mm": 250, "h_mm": 400, "top_continuous": "2HPB235-12"}},
+                    # Omit vertical beam on Axis 3 -> right edge of B2 unsupported!
+                ],
+                "slabs": [
+                    # Merged mega-slab across L4_MID + overlapping duplicate + missing negative bars!
+                    {"id": "B_MEGA", "kind": "cast_in_place", "boundary_grids": {"x": ["1", "3"], "y": ["A", "B"]}, "thickness_mm": 100, "bottom_x": "HPB235-8@200", "bottom_y": "HPB235-8@200"},
+                    {"id": "B_DUP", "kind": "cast_in_place", "boundary_grids": {"x": ["1", "2"], "y": ["A", "B"]}, "thickness_mm": 100, "bottom_x": "HPB235-8@200", "bottom_y": "HPB235-8@200"},
+                ],
+            }
+        ],
+    }
+    rep_bad = validate_ir.validate_ir(base_ir, strict_completeness=True)
+    assert rep_bad["passed"] is False
+    bad_codes = {e["code"] for e in rep_bad["errors"]}
+    assert "SLAB_OVERLAP_COLLISION" in bad_codes
+    assert "SLAB_SLICED_BY_BEAM_OR_WALL" in bad_codes
+    assert "SLAB_EDGE_UNSUPPORTED" in bad_codes
+    assert "SLAB_FULL_MISSING_NEG_BAR" in bad_codes
+
+    # Fix framing (add L5 on Axis 3), split B_MEGA into B1 + B2, share one interior bar on L4_MID
+    base_ir["floors"][0]["beams"].append(
+        {"id": "L5", "axis_line": {"type": "vertical", "axis": "3", "from": "A", "to": "B"}, "centralized": {"b_mm": 250, "h_mm": 400, "top_continuous": "2HPB235-12"}}
+    )
+    base_ir["floors"][0]["slabs"] = [
+        {
+            "id": "B1", "kind": "cast_in_place", "boundary_grids": {"x": ["1", "2"], "y": ["A", "B"]}, "thickness_mm": 100,
+            "bottom_x": "HPB235-8@200", "bottom_y": "HPB235-8@200",
+            "negative_bars": [
+                {"edge": "left", "support_type": "exterior", "spec": "HPB235-8@200", "len_mm": 700},
+                {"edge": "right", "support_type": "interior", "spec": "HPB235-8@200", "left_mm": 700, "right_mm": 700},
+                {"edge": "top", "support_type": "exterior", "spec": "HPB235-8@200", "len_mm": 700},
+                {"edge": "bottom", "support_type": "exterior", "spec": "HPB235-8@200", "len_mm": 700},
+            ],
+        },
+        {
+            "id": "B2", "kind": "cast_in_place", "boundary_grids": {"x": ["2", "3"], "y": ["A", "B"]}, "thickness_mm": 100,
+            "bottom_x": "HPB235-8@200", "bottom_y": "HPB235-8@200",
+            # Note: 'left' edge shares B1's interior bar across Axis 2 (L4_MID) without duplicating!
+            "negative_bars": [
+                {"edge": "right", "support_type": "exterior", "spec": "HPB235-8@200", "len_mm": 700},
+                {"edge": "top", "support_type": "exterior", "spec": "HPB235-8@200", "len_mm": 700},
+                {"edge": "bottom", "support_type": "exterior", "spec": "HPB235-8@200", "len_mm": 700},
+            ],
+        },
+    ]
+    rep_ok = validate_ir.validate_ir(base_ir, strict_completeness=True)
+    assert rep_ok["passed"] is True, f"Fixed IR failed: {rep_ok['errors']}"
 
 
 def test_fast_track_build_dossier_from_ir_zero_regression(tmp_path: Path):

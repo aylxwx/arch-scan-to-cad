@@ -3,17 +3,15 @@
 > 切换设备后，新会话先读本文件和 `docs/decisions.md`，即可恢复上下文。
 
 ## 当前状态
-- **当前阶段**：**Phase 4.4（`ADR-021` 跨 Agent 与国产/弱模型「一核双档（Dual-Gear）」硬门禁状态机架构落地验收完毕，已打回退标签 `v2.0-pre-dual-gear` 且零损 Antigravity + Neon 主力体验！）**
+- **当前阶段**：**Phase 4.6（`ADR-022` 复杂多体系案例 `simple06` 全楼 7 层 20 图 1:1 精转验收：斜交梁平行标注 / 相似梁归并与共线连续多跨合并 / 引线紧凑避让 / `22G101-1` 标准平法梁编号升级全部达标！）**
   - **回退安全基线**：Git Annotated Tag `v2.0-pre-dual-gear`（指向 `1232b09`）+ 本地完整快照 `outputs/_backup_pre_dual_gear/`。
-  - **一核双档跨平台升级（`ADR-021`）**：
-    - 新增两阶段硬门禁状态机 `scripts/cad_workflow.py`（硬锁 A 开工对齐 + 硬锁 B《原图完全理解与构件清点确认书》+ 非空切片 100% 考勤 + 阻塞疑点拦截 + 单步教练 `next` + 极简扁平 CSV 分片录入；高能档 `build-dossier --from-ir` 零摩擦复用）；
-    - 新增 `scripts/core/ir_normalizer.py` 与 `validate_ir.py --strict-completeness` 6 项防偷懒完整性门禁（`polygonize` 闭合房间覆盖率精准报缺格，`simple05 v12` 实测 10 层 `97.2%~100.0%` 0 误报）；
-    - 升级 `scripts/preprocess.py`（`--prune-blank` 空白片剔除、`--budget eco` 1400px 适配国产 VLM、`--with-ruler` 坐标标尺、`extract-text` 矢量 PDF 0-Token 提字、可选 `--ocr-hint` 钩子）；
-    - 手术式升级 `SKILL.md`（仅 +5 行）+ 新增按需手册 `references/guided-strict-mode.md`（Antigravity+Neon 0 额外上下文负担）；
-    - 全仓自动化测试扩展至 **`pytest tests -v` 26/26 全绿（0 告警）**。
-  - **上一阶段交付基线**：`outputs/simple05/simple05_FULL_EXACT_v12.dxf`（27 张完整结构图）。
-- **最后更新**：2026-12-08
-- **当前目标**：完成 `ADR-021` 提交与跨设备推送；用户可在 Codex / WorkBuddy / 豆包 / OpenCode + 国产模型环境实测 Gear 1 强管控托管档效果，并在 YJK/PKPM 真机验收 `.ydb` 三维模型。
+  - **本阶段最新工程升级**：
+    - `scripts/render_dxf.py`：统一 0°/90°/斜交梁 `22G101-1` 平法引线算法（文字严格平行于梁、引线严格垂直于梁、`-90° < rot <= 90°` 防倒置），在 `PlacementManager` 中纳入引线线段冲突（跨字/串扰重罚）、斜翼尺寸带及梁图洞口/楼梯前置障碍；新增非框架相似梁空间聚类自动归并、紧凑短引线限制及自适应字高分级退让；全量 6 张梁图实测 **文字旋转 OBB 重叠 `text_ov=0`、`0` 超长串线**；
+    - `outputs/simple06/work/build_simple06_ir.py` & `beam_catalog.json`：合并 `2~6`/`7~11` 共线多跨次梁（包含 `LL7(4A)` `1625mm` 悬挑），全楼 7 层梁号 100% 升级为 `22G101-1` 标准 **`KLx(跨数)` / `KLx(跨数A)` / `WKLx(跨数[A])` / `Lx(跨数)` / `QLx` / `JLx(1)`**（保留 `orig_tag` 原图老编号映射，并依 `结施 26` `1-1` 剖面修正 `YL1` 为 `2HPB235-12` / `3HRB335-14`）；
+    - `scripts/render_report.py`：升级 `梁编号配筋表` 优先展示标准平法编号并将原图编号收入备注列，同步刷新 39 截图审计 HTML（`simple06_audit_report.html`）、MD 及 5 表 Excel（`simple06_member_rebar_tables.xlsx`，177 行 `BAD rows=0`）；
+    - 既有几何/文档基准保持完好：`validate_ir.py --strict-completeness` **0 Errors**（6 层 `100.0%` 覆盖）、`audit_dxf.py` 总图及 `20/20` 分图 **`21/21 ALL PASS`**。
+- **最后更新**：2026-12-09
+- **当前目标**：完成 `ADR-021` + `ADR-022` 统一提交与跨设备推送；后续在 Codex / WorkBuddy / 豆包 / OpenCode 实测 Gear 1 托管档并在 YJK/PKPM 真机验收 `.ydb` 三维模型。
 
 ---
 
@@ -102,6 +100,10 @@
   - 落地路线 1 离线建模器 `scripts/build_ydb.py` 与三道门禁反演校验器 `scripts/validate_ydb.py`，在 `simple01~05` 全仓 5 套真实案例（含砖混 727 墙洞、3.3m 大悬挑变截面框架、147m 双区 7,771 梁综合楼）实测全部 `passed: true`（`ID` 外键与 `idNew` 镜像断链均为 `0`，柱中心反演误差 `0.00mm`）；
   - 落地跨机零硬编码环境探测器 `scripts/probe_env.py`（含 `--dump-pkpm-api` AST 签名提取）、YJK 9.0 双模驱动 `scripts/yjk_api_driver.py`（兼容路线 2 `direct_pipe` 与路线 4 `YJK Agent` `bridge`，含 `config.json` 自动补丁）、路线 3 打包器 `scripts/pkpm_agent_pack.py` 以及强制先对齐再建模的仓库级技能 `.agents/skills/arch-scan-to-model/SKILL.md`。
 
+- [x] **Phase 4.5 `ADR-022` `simple06`（1993 会馆主楼 · 全楼 7 层 20 图 + 39 截图审计报告）精转验收与 Skill 经验固化**：
+  - 完整还原 45° 纯砖混斜翼 `W45`（`WB` 500mm 内凹折墙、`W2/W4` 双卫 600mm 双壁管井配 `M十八`、`W3` 背靠背壁橱 `Z` 形折墙与 `L` 形玄关板、`XB1~XB4` 精准分带）、乙段二层西翼多段折形/错台外墙与内庭院、乙段屋面正八角形多功能厅及基础平面 `96` 段条基上下对齐；
+  - 落地 4 项结构交圈硬门禁、探索者 TSSD 标准 `|×|` 墙洞与圈梁避让、旋转 OBB 文字避让、第四章图文证据卡片与高清压缩 HTML 报告，全部沉淀入 `SKILL.md`、`references/`、`docs/knowledge/cad-ezdxf-tssd-spec.md` 与 `ADR-022`；全仓 `pytest` **28/28 PASS**，`simple06` **20/20 DXF ALL PASS（`slab_text_overlaps=0`）**。
+
 ---
 
 ## 下一步待办（Next Up）
@@ -111,11 +113,13 @@
 - [ ] **Phase 4.3 路线 3 真机探测与联调**：在装有 `PKPM 2027R1.0-64+` 的环境运行 `python scripts/probe_env.py --dump-pkpm-api` 提取完整 `PKPMMCP/Base.py` 签名并实测 PKPM Agent 一键建模
 - [ ] **Phase 4.4 二期进阶能力**：开发基于建筑房间功能 + 当代荷载规范 + 建筑做法与隔墙布置的楼面恒活载与梁间线荷载自动推导模块
 - [ ] **Git 提交与跨设备推送**：待用户确认后执行 `git add` / `git commit` / `git push` 同步至远程仓库
+- [ ] **`simple06` 建模缺陷**：`build_ydb.py outputs/simple06/simple06_ir.json` 在 `model_core.resolve_pt` 抛 `KeyError: ''`（某柱 `grid_pos` 轴号为空，疑似 45° 斜翼 `W45` 轴网未映射），斜交轴网案例暂无法生成 `.ydb`
 
 ---
 
 ## 交接备忘（Handoff Notes）
 - 远程仓库地址：`https://github.com/aylxwx/arch-scan-to-cad.git`
+- **集团技术建设会议汇报 PPT（2026-12-11）**：`outputs/老旧建筑结构图纸智能转绘与三维建模工具-集团技术建设会议汇报.pptx`（41 页可编辑 PPTX，土木配色，CAD 截图全部从各案例最新 DXF 现场渲染）；ppt-master 工程目录 `outputs/ppt-report_20261211/`（`svg_output/`、`images/`、`notes/`）。
 - 运行环境：项目根目录 `.venv`（`pip install -r requirements.txt`，含 `shapely>=2.0.0`），全脚本零硬编码绝对路径。
 - 本地五大真实案例全楼最新验收产物（合计 **85 张标准 `22G101` + TSSD 施工图**，均位于被 `.gitignore` 忽略的 `outputs/`）：
   - **`simple01`（2003 · 案例 A，全楼 8 层 15 图 `v3`）**：`outputs/simple01/simple01_FULL_22G101_v3.dxf`、`simple01_FULL_report.html`
@@ -123,6 +127,7 @@
   - **`simple02`（1990 · 案例 B，全楼 13 层 24 图 `v4`，含 221 桩、附房、梁柱外皮齐平偏心与双向打断梁线）**：`outputs/simple02/simple02_FULL_22G101_v4.dxf`、`simple02_FULL_report.html`
   - **`simple04`（1991 · 案例 D 手机实拍，全楼 4 层 7 图 `v1`，含倒 T 条基、3.3m 大悬挑、室外梯、自由边板边线与 `bad_shx=0`）**：`outputs/simple04/simple04_FULL_22G101_v1.dxf`、`outputs/simple04/sheets/simple04_FULL_22G101_v1_*.dxf`、`simple04_FULL_report.html` & `.md`
   - **`simple05`（2003 · 案例 E 5.1 万㎡商业综合楼，全楼 12 层 22 图 `v8`，3,358 独立板块完整四向 `HRB400` 配筋 + 钢筋/文字零碰撞避让 + 全 22 图紧凑版结构层高表 + 梁三排筋 `22G101-1` + 原图编号配筋对照表）**：`outputs/simple05/simple05_FULL_EXACT_v8.dxf`、`outputs/simple05/simple05_FULL_report.html` & `.md`、`outputs/simple05/simple05_slab_rebar_table.md`
+  - **`simple06`（1993 · 案例 F 综合会馆主楼，全楼 7 层 20 图，45° 纯砖混斜翼 `W45` 折墙/管井/`Z`形壁橱 + 乙段西翼折墙 + 正八角多功能厅 + 全楼探索者 `|×|` 结构墙洞 + 39 张高清原图截图 11.09 MB 自包含 HTML 审计报告）**：`outputs/simple06/simple06_22G101.dxf`、`outputs/simple06/sheets/*.dxf`（20/20 PASS）、`outputs/simple06/simple06_audit_report.html` & `.md`
 
 ---
 
@@ -150,3 +155,4 @@
 | 2026-12-06 | 完成 **转图 v9 终局体系（`ADR-018`）**：对齐公司标准 `图层线形.dxf`（`$LTSCALE=10*scale`、语义分离图层）、真实俯视梁边虚实投影、加粗梁内吊筋/附加箍筋、全图紧凑层高表、通用结构节点与柱配筋大样引擎及 15 项自动门禁 `audit_dxf.py`，交付 `simple05_FULL_EXACT_v12.dxf`（27 张完整结构图） |
 | 2026-12-07 | 完成 **第一性原理全仓深度审查与 Phase A/B/C 一步到位升级（`ADR-019` + `ADR-020`）**：清零全部 28 项 P0 工程/安全漏洞；抽出 `scripts/core/` SSOT 内核与正式 `ir_schema.json`；`model_core.py` 空间哈希提速 30.6×（`98.27s → 3.21s`）；交付五大 Phase C 闭环工具（`preprocess.py overlay`、`apply_decisions.py`、`check_capacity_gap.py` 红/黄/绿配筋缺口热力图、`export_bom.py`、`import_legacy_dxf.py`）并建成 `tests/` 自动化测试套件（`21/21` PASS · 0 告警） |
 | 2026-12-08 | 完成 **跨 Agent 与国产/弱模型「一核双档（Dual-Gear）」硬门禁重构（`ADR-021`）**：先打回退标签 `v2.0-pre-dual-gear` + 本地快照备份；落地两阶段硬门禁总控 `cad_workflow.py`（双硬锁 + 极简 CSV 分片 + 单步教练 `next` + 《原图完全理解与构件清点确认书》）、`ir_normalizer.py`、`validate_ir.py` 6 项防偷懒完整性门禁、`preprocess.py` 75% 省流标尺切片与矢量 PDF 0-Token 提字，以及零损 Antigravity+Neon 的双档 Skill；`pytest tests -v` **26/26 全绿 0 告警** |
+| 2026-12-09 | 完成 **Phase 4.5 `ADR-022` 复杂多体系案例 `simple06`（7 层 20 图 + 39 截图 HTML 报告）全量精转验收与经验固化**：新增 4 项结构交圈/完整负筋硬门禁、探索者 TSSD 标准 `|×|` 墙洞与圈梁避让、斜翼旋转 OBB 避让及全证据图文压缩 HTML 报告；全部实战规范固化至 `SKILL.md` 及 `references/`，`simple06` **20/20 DXF 全绿（0 重叠）**，全仓 **`pytest` 28/28 全绿** |

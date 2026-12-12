@@ -39,6 +39,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from core.geom_engine import build_wings_map, compute_grid_world_bounds, resolve_pt
 from core.layer_standard import (
     BEAM_GEOM_LAYERS,
     BYLAYER_HATCH_LAYERS,
@@ -58,23 +59,35 @@ def _visual_units(text: str) -> float:
     return u * 0.74
 
 
-def _text_box(ent) -> tuple[float, float, float, float]:
+def _text_box(ent) -> tuple[float, float, float, float, tuple[tuple[float, float], ...] | None]:
     ins = ent.dxf.insert
     h = float(ent.dxf.height)
     wf = float(ent.dxf.get("width", 0.7))
     rot = float(ent.dxf.get("rotation", 0.0)) % 360.0
     tw = _visual_units(ent.dxf.text) * h * (wf / 0.7)
     x, y = float(ins.x), float(ins.y)
-    if abs(rot - 90.0) < 5.0:
-        return (x - h, y, x, y + tw)
-    return (x, y, x + tw, y + h)
+    if abs(rot) < 1e-3 or abs(rot - 360.0) < 1e-3:
+        return (x, y, x + tw, y + h, None)
+    if abs(rot - 90.0) < 1e-3:
+        return (x - h, y, x, y + tw, None)
+    rad = math.radians(rot)
+    c, s = math.cos(rad), math.sin(rad)
+    corners = tuple(
+        (x + lx * c - ly * s, y + lx * s + ly * c)
+        for lx, ly in ((0.0, 0.0), (tw, 0.0), (tw, h), (0.0, h))
+    )
+    xs_c = [p[0] for p in corners]
+    ys_c = [p[1] for p in corners]
+    return (min(xs_c), min(ys_c), max(xs_c), max(ys_c), corners)
 
 
-def _check_text_overlaps(boxes: list[tuple[float, float, float, float, str, str]]) -> list[dict]:
-    """Spatial-hashed O(N) 2D AABB text overlap detector."""
+def _check_text_overlaps(boxes: list[tuple[float, float, float, float, tuple[tuple[float, float], ...] | None, str, str]]) -> list[dict]:
+    """Spatial-hashed O(N) 2D overlap detector with exact OBB verification for rotated diagonal texts."""
+    from shapely.geometry import Polygon as _SPoly
+
     cell = 2000.0
     grid: dict[tuple[int, int], list[int]] = {}
-    for idx, (x0, y0, x1, y1, _, _) in enumerate(boxes):
+    for idx, (x0, y0, x1, y1, _, _, _) in enumerate(boxes):
         for ix in range(int(math.floor(x0 / cell)), int(math.floor(x1 / cell)) + 1):
             for iy in range(int(math.floor(y0 / cell)), int(math.floor(y1 / cell)) + 1):
                 grid.setdefault((ix, iy), []).append(idx)
@@ -84,22 +97,28 @@ def _check_text_overlaps(boxes: list[tuple[float, float, float, float, str, str]
         n = len(ids)
         for i in range(n):
             a = ids[i]
-            ax0, ay0, ax1, ay1, atxt, alyr = boxes[a]
+            ax0, ay0, ax1, ay1, acorn, atxt, alyr = boxes[a]
             for j in range(i + 1, n):
                 b = ids[j]
                 pair = (a, b) if a < b else (b, a)
                 if pair in seen:
                     continue
                 seen.add(pair)
-                bx0, by0, bx1, by1, btxt, blyr = boxes[b]
+                bx0, by0, bx1, by1, bcorn, btxt, blyr = boxes[b]
                 ox = min(ax1, bx1) - max(ax0, bx0)
                 oy = min(ay1, by1) - max(ay0, by0)
                 if ox > 12.0 and oy > 12.0:
-                    overlaps.append({
-                        "a": f"{alyr}:{atxt}",
-                        "b": f"{blyr}:{btxt}",
-                        "overlap_mm2": round(ox * oy, 1),
-                    })
+                    ov_area = ox * oy
+                    if acorn is not None or bcorn is not None:
+                        pa = _SPoly(acorn) if acorn is not None else _SPoly([(ax0, ay0), (ax1, ay0), (ax1, ay1), (ax0, ay1)])
+                        pb = _SPoly(bcorn) if bcorn is not None else _SPoly([(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)])
+                        ov_area = pa.intersection(pb).area
+                    if ov_area > 12.0:
+                        overlaps.append({
+                            "a": f"{alyr}:{atxt}",
+                            "b": f"{blyr}:{btxt}",
+                            "overlap_mm2": round(ov_area, 1),
+                        })
     return overlaps
 
 
@@ -192,7 +211,7 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
             beam_non_lines += 1
 
         min_beam_add_w = min(15.0 * sf, 12.0) if sf < 1.0 else 15.0 * sf
-        min_slab_rebar_w = 0.45 * scale
+        min_slab_rebar_w = 0.27 * scale
         min_rein_w = 0.15 * scale
         min_frame_dim = 250.0 * scale
 
@@ -267,7 +286,7 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
 
     # Gate 8: Slab rebar boldness + slab text overlap
     if slab_rebar_thin > 0:
-        fail("SLAB_REBAR_NOT_BOLD", f"楼板钢筋层有 {slab_rebar_thin}/{slab_rebar_total} 个非 50mm 加粗 PL", "SLAB_REIN_BOT / SLAB_REIN_TOP 必须采用 const_width=50mm 的 LWPOLYLINE。")
+        fail("SLAB_REBAR_NOT_BOLD", f"楼板钢筋层有 {slab_rebar_thin}/{slab_rebar_total} 个非 30mm 加粗 PL", "SLAB_REIN_BOT / SLAB_REIN_TOP 必须采用 const_width=30mm 的 LWPOLYLINE。")
     ov_list = _check_text_overlaps(slab_text_boxes)
     metrics["slab_text_overlaps"] = len(ov_list)
     if ov_list:
@@ -325,8 +344,8 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
     metrics["beam_add_protrusion_checked"] = False
     if ir_path is not None and ir_path.exists() and beam_add_total > 0 and dedup_frames:
         ir_data = json.loads(ir_path.read_text(encoding="utf-8"))
-        # Precompute per-floor normalized beam segments in floor-local coordinates shifted by (-min_x, -min_y)
-        floor_beams: list[tuple[str, float, float, list[tuple[str, float, float, float, float]]]] = []
+        # Precompute per-floor normalized beam segments in floor-local coordinates shifted by (-min_xf, -min_yf)
+        floor_beams: list[tuple[str, float, float, list[tuple[str, float, float, float, float, float]]]] = []
         for fl in ir_data.get("floors", []):
             grid = fl.get("grid", {})
             x_axes = grid.get("x_axes", [])
@@ -335,23 +354,26 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
                 continue
             xm = {str(a["label"]): float(a["coord_mm"]) for a in x_axes}
             ym = {str(a["label"]): float(a["coord_mm"]) for a in y_axes}
-            min_xf, min_yf = min(xm.values()), min(ym.values())
-            fl_bms: list[tuple[str, float, float, float, float]] = []
+            wm = build_wings_map(grid, xm, ym)
+            min_xf, min_yf, _, _ = compute_grid_world_bounds(grid, xm, ym, wings_map=wm)
+            fl_bms: list[tuple[str, float, float, float, float, float]] = []
             for bm in fl.get("beams", []):
                 if bm.get("separate_subplan"):
                     continue
                 b_mm = float((bm.get("centralized") or {}).get("b_mm", 300.0))
                 if bm.get("start_grid") and bm.get("end_grid"):
                     sg, eg = bm["start_grid"], bm["end_grid"]
-                    if str(sg.get("x")) in xm and str(sg.get("y")) in ym and str(eg.get("x")) in xm and str(eg.get("y")) in ym:
-                        x0 = xm[str(sg["x"])] + float(sg.get("dx_mm", 0.0)) - min_xf
-                        y0 = ym[str(sg["y"])] + float(sg.get("dy_mm", 0.0)) - min_yf
-                        x1 = xm[str(eg["x"])] + float(eg.get("dx_mm", 0.0)) - min_xf
-                        y1 = ym[str(eg["y"])] + float(eg.get("dy_mm", 0.0)) - min_yf
+                    try:
+                        x0, y0 = resolve_pt(sg, xm, ym, -min_xf, -min_yf, wings_map=wm)
+                        x1, y1 = resolve_pt(eg, xm, ym, -min_xf, -min_yf, wings_map=wm)
                         if abs(y1 - y0) <= 5.0:
-                            fl_bms.append(("H", min(x0, x1), max(x0, x1), 0.5 * (y0 + y1), b_mm))
+                            fl_bms.append(("H", min(x0, x1), max(x0, x1), 0.5 * (y0 + y1), b_mm, 0.0))
                         elif abs(x1 - x0) <= 5.0:
-                            fl_bms.append(("V", min(y0, y1), max(y0, y1), 0.5 * (x0 + x1), b_mm))
+                            fl_bms.append(("V", min(y0, y1), max(y0, y1), 0.5 * (x0 + x1), b_mm, 0.0))
+                        else:
+                            fl_bms.append(("D", x0, y0, x1, y1, b_mm))
+                    except KeyError:
+                        pass
                     continue
                 al = bm.get("axis_line") or {}
                 off = float(al.get("offset_mm", 0.0))
@@ -359,11 +381,11 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
                 if al.get("type") == "horizontal" and str(al.get("axis")) in ym and str(al.get("from")) in xm and str(al.get("to")) in xm:
                     y0 = ym[str(al["axis"])] + off - min_yf
                     x0, x1 = sorted([xm[str(al["from"])] - es - min_xf, xm[str(al["to"])] + ee - min_xf])
-                    fl_bms.append(("H", x0, x1, y0, b_mm))
+                    fl_bms.append(("H", x0, x1, y0, b_mm, 0.0))
                 elif al.get("type") == "vertical" and str(al.get("axis")) in xm and str(al.get("from")) in ym and str(al.get("to")) in ym:
                     x0 = xm[str(al["axis"])] + off - min_xf
                     y0, y1 = sorted([ym[str(al["from"])] - es - min_yf, ym[str(al["to"])] + ee - min_yf])
-                    fl_bms.append(("V", y0, y1, x0, b_mm))
+                    fl_bms.append(("V", y0, y1, x0, b_mm, 0.0))
             if fl_bms:
                 floor_beams.append((str(fl.get("name", fl.get("floor_id", ""))), min_xf, min_yf, fl_bms))
 
@@ -409,14 +431,34 @@ def audit_dxf(dxf_path: Path, scale: float = 100.0, allow_fixed_overlap: bool = 
             cand_floors = [fb for fb in floor_beams if fb[0] and fb[0] in ftitle] or floor_beams
             ok = False
             for _, _, _, fl_bms in cand_floors:
-                for ori, a0, a1, c0, b_mm in fl_bms:
-                    half = b_mm * 0.5 + 1.0
-                    if ori == "H" and a0 - 400 <= lmx <= a1 + 400 and abs(lmy - c0) <= half:
-                        if (lymin - cw * 0.5) >= (c0 - half) and (lymax + cw * 0.5) <= (c0 + half):
-                            ok = True
-                            break
-                    elif ori == "V" and a0 - 400 <= lmy <= a1 + 400 and abs(lmx - c0) <= half:
-                        if (lxmin - cw * 0.5) >= (c0 - half) and (lxmax + cw * 0.5) <= (c0 + half):
+                for ori, v0, v1, v2, v3, v4 in fl_bms:
+                    if ori in ("H", "V"):
+                        a0, a1, c0, b_mm = v0, v1, v2, v3
+                        half = b_mm * 0.5 + 1.0
+                        if ori == "H" and a0 - 400 <= lmx <= a1 + 400 and abs(lmy - c0) <= half:
+                            if (lymin - cw * 0.5) >= (c0 - half) and (lymax + cw * 0.5) <= (c0 + half):
+                                ok = True
+                                break
+                        elif ori == "V" and a0 - 400 <= lmy <= a1 + 400 and abs(lmx - c0) <= half:
+                            if (lxmin - cw * 0.5) >= (c0 - half) and (lxmax + cw * 0.5) <= (c0 + half):
+                                ok = True
+                                break
+                    elif ori == "D":
+                        bx0, by0, bx1, by1, b_mm = v0, v1, v2, v3, v4
+                        L_d = max(math.hypot(bx1 - bx0, by1 - by0), 1.0)
+                        ux_d, uy_d = (bx1 - bx0) / L_d, (by1 - by0) / L_d
+                        nx_d, ny_d = -uy_d, ux_d
+                        half = b_mm * 0.5 + 1.0
+                        # Check every vertex normal offset against diagonal beam width
+                        all_in = True
+                        for px_pt, py_pt in pts:
+                            lx_p, ly_p = px_pt - loc_ox, py_pt - loc_oy
+                            t_p = (lx_p - bx0) * ux_d + (ly_p - by0) * uy_d
+                            d_n = abs((lx_p - bx0) * nx_d + (ly_p - by0) * ny_d) + cw * 0.5
+                            if not (-400.0 <= t_p <= L_d + 400.0 and d_n <= half):
+                                all_in = False
+                                break
+                        if all_in:
                             ok = True
                             break
                 if ok:

@@ -33,7 +33,7 @@
 | | `COLU_TH` / **`COLU_TH_HATCH`** | 剪力墙边缘构件(`YBZ`/`GBZ`)轮廓 / 填充 | `7` / `253` | `Continuous` | `40` / `13` | 是 |
 | | `COLU_GZ` / `COLU_DIM` / `COLU_TEXT` / `COLU_TH_TEXT` | 构造柱轮廓（填充居 `COLU_HATCH`） / 柱偏心尺寸 / 柱编号注写 | `6`/`3`/`7`/`7` | `Continuous` | `35`~`15` | 是 |
 | | `WALL` / **`WALL_HATCH`** | 承重砖墙·剪力墙轮廓（0 填充） / 剪力墙填充 | `2` / `253` | `Continuous` | `40` / `13` | 是 |
-| | `WALL_HOLE` / `WALL_BEAM` / `WALL_TEXT` / `WALL_PART` | 墙洞线 / 剪力墙连梁(`LL`) / 墙标注 / 轻质隔墙 | `7`/`6`/`7`/`8` | `Cont`/`Cont`/`Cont`/`DASH` | `18`~`30` | 是 |
+| | `WALL_HOLE` / `WALL_BEAM` / `WALL_TEXT` / `WALL_PART` | 探索者结构墙洞（`WALL`连续双黄线 + `WALL_HOLE`白实线两端封口+对角`×`线，禁用建筑门窗画法）/ 剪力墙连梁(`LL`) / 墙标注 / 轻质隔墙 | `7`/`6`/`7`/`8` | `Cont`/`Cont`/`Cont`/`DASH` | `18`~`30` | 是 |
 | **梁** | **`BEAM`** / **`BEAM_CON`** | 一般位置框架主梁（双侧有板，**虚线**） / 边梁·洞口边主梁（**实线**） | `4` / `4` | **`DASHED`** / **`Continuous`** | `30` / `35` | 是 |
 | | **`BEAM_SE`** / **`BEAM_SE_CON`** | 一般位置次梁（双侧有板，**虚线**） / 边次梁·洞口边次梁（**实线**） | `144` / `144` | **`DASHED`** / **`Continuous`** | `25` / `30` | 是 |
 | | **`BEAM_CONC_TEXT`** | 梁集中标注文字、引出线与重复梁编号（独立语义层） | `3` | `Continuous` | `20` | 是 |
@@ -65,7 +65,10 @@
 
 ## 3. 结构模板一致化、柱墙填充分离与加粗梁内吊筋/附加箍筋
 
-1. **柱/墙轮廓与填充严格分离 + 柱图完整尺寸标注（`COLU_DIM`）**：`COLU`/`COLU_TH`/`COLU_GZ`/`WALL` 只放闭合 `LWPOLYLINE` 轮廓；所有 `SOLID` 填充放 `COLU_HATCH`/`COLU_TH_HATCH`/`WALL_HATCH`，且必须传 **`color=256`（BYLAYER）** 确保填充遵循图层色（ACI `253`）而非默认白色！**在柱平法施工图（`mode="column"`）中，默认必须为每根柱绘制 `COLU_DIM` 截面轴线分寸（`b1|b2`、`h1|h2`，如 `400|400`、`300|300` 或偏心分寸），并自动补全全部偏离轴网柱（`dx_mm`/`dy_mm != 0`）的轴线定位尺寸，经 `PlacementManager` 与 `COLU_TEXT` 零重叠避让**。
+1. **柱/墙轮廓与填充严格分离 + 探索者标准结构墙洞画法 + 柱图完整尺寸标注（`COLU_DIM`）**：
+   - `COLU`/`COLU_TH`/`COLU_GZ`/`WALL` 只放闭合 `LWPOLYLINE` 轮廓；所有 `SOLID` 填充放 `COLU_HATCH`/`COLU_TH_HATCH`/`WALL_HATCH`，且必须传 **`color=256`（BYLAYER）** 确保填充遵循图层色（ACI `253`）而非默认白色！
+   - **探索者标准结构墙洞画法（`WALL_HOLE`，严禁建筑门窗画法）**：对照公司样板 `图层线形.dxf`，砌体/剪力墙洞口统一采用 **`WALL` 保持连续双黄线 + `WALL_HOLE`（白色 `ACI 7`、`Continuous` 实线）绘制两端垂墙封口线与对角 `×` 交叉线**（4 线结构墙洞符号，严禁画建筑四线窗扇或双虚线门）；剪力墙 `WALL_HATCH` 在洞口内自动断开；墙顶圈梁（`kind="ring_beam"`）与普通框架/次梁物理分离，确保圈梁绝不覆盖或吞掉 `WALL_HOLE` 墙洞符号。
+   - **在柱平法施工图（`mode="column"`）中**，默认必须为每根柱绘制 `COLU_DIM` 截面轴线分寸（`b1|b2`、`h1|h2`，如 `400|400`、`300|300` 或偏心分寸），并自动补全全部偏离轴网柱（`dx_mm`/`dy_mm != 0`）的轴线定位尺寸，经 `PlacementManager` 与 `COLU_TEXT` 零重叠避让。
 2. **梁板图结构模板 100% 一致（真实俯视可见性投影）**：
    - 梁平法图、板配筋图、柱墙图共用同一套 `build_and_draw_structural_geometry()` 梁模板：
    - 对统一布尔求并后的每条梁边线，在开洞角点自动切段并仅探测**该边线自身外侧（`-180mm`）**：
@@ -80,7 +83,7 @@
 
 ## 4. 现浇板、强化开洞/扶梯/悬挑板与大样图制图规范
 
-1. **楼板语义文字分色分层**：`SLAB_BOT_TEXT`(洋红) / `SLAB_TOP_TEXT`(绿) / `SLAB_TOP_LEN`(黄) / `SLAB_TAG`(青，精简画法板号) / `FLOOR_TEXT`(白，板厚/高差/洞名)；钢筋 `SLAB_REIN_BOT`(洋红 50mm PL) 与 `SLAB_REIN_TOP`(红 50mm PL) 错轨避让 + `PlacementManager` 零叠字。
+1. **楼板语义文字分色分层与旋转 OBB 零碰撞避让**：`SLAB_BOT_TEXT`(洋红) / `SLAB_TOP_TEXT`(绿) / `SLAB_TOP_LEN`(黄) / `SLAB_TAG`(青，精简画法板号) / `FLOOR_TEXT`(白，板厚/高差/洞名)；钢筋 `SLAB_REIN_BOT`(洋红 50mm PL) 与 `SLAB_REIN_TOP`(红 50mm PL) 错轨避让 + `PlacementManager` **旋转 OBB 精确碰撞检测**（覆盖 45° 斜翼与窄小板块的负筋与 `h=xxx` 板厚字高降档避让），保证总图及全部独立分图 **`slab_text_overlaps == 0`**。
 2. **板洞、楼梯、扶梯与悬挑板强化表达**（同时同步到梁图模板）：
    - **全房间开洞 / 井道 / 中庭（`kind="opening"`, `opening_style="full_room"`）**：`FLOOR_HOLE` 闭合外框 + 满格 `X` 对角叉线（不添加角部实心三角填充）+ `FLOOR_HOLE_DIM` 洞内尺寸（可选）+ `FLOOR_TEXT` 洞名；
    - **楼梯间开洞（`opening_style="stair"`）**：`FLOOR_HOLE` 闭合外框 + 单对角线 + 梯名；
@@ -102,7 +105,7 @@
 
 ## 6. 交付前 4 层质量门禁（一键自动化）
 
-1. **Layer-1（IR 硬校验）**：`python scripts/validate_ir.py <ir.json>` → `errors == 0`。
-2. **Layer-2（15 项一键 DXF 审计）**：`python scripts/audit_dxf.py <out.dxf> --scale 100 --ir <ir.json>` → **`passed == true, failures == 0`**（覆盖 `$LTSCALE=10*scale` 与精确线型周期、零 SHX 问号、`width=0.7`、纯 `(0,0)` 基线、零错写多排筋、BYLAYER 填充、柱墙零混填充、纯 `LINE` 梁与虚实线型、零旧合并层、加粗 `BEAM_ADD` 及全图梁宽零探出、比例自适应板筋、`SLAB` 零叠字、图框零重叠、闭合 `FLOOR_HOLE`、加粗 `REIN`）。
-3. **Layer-3（原图叠图）**：线性/4 点单应性反投影复核零漏项。
-4. **Layer-4（高倍目视）**：必看实虚模板、加粗梁内吊筋、语义分色板筋、开洞/扶梯符号、大样剖面与标高尺寸、层高表净空；若目标 DXF 被 AutoCAD 锁定，递增版本号（`_v2.dxf`）输出。
+1. **Layer-1（IR 硬校验）**：`python scripts/validate_ir.py <ir.json> --strict-completeness` → `errors == 0`（含 4 项结构交圈与完整负筋门禁：`SLAB_OVERLAP_COLLISION`、`SLAB_SLICED_BY_BEAM_OR_WALL`、`SLAB_EDGE_UNSUPPORTED`、`SLAB_FULL_MISSING_NEG_BAR`）。
+2. **Layer-2（15 项一键 DXF 审计）**：`python scripts/audit_dxf.py <out.dxf> --scale 100 --ir <ir.json>` → **总图及全部独立分图均 `passed == true, failures == 0`**（覆盖 `$LTSCALE=10*scale` 与精确线型周期、零 SHX 问号、`width=0.7`、纯 `(0,0)` 基线、零错写多排筋、BYLAYER 填充、柱墙零混填充、纯 `LINE` 梁与虚实线型、零旧合并层、加粗 `BEAM_ADD` 及全图梁宽零探出、比例自适应板筋、`SLAB` 零叠字、图框零重叠、闭合 `FLOOR_HOLE`、加粗 `REIN`）。
+3. **Layer-3（原图叠图 + HTML 图文复核）**：线性/4 点单应性反投影复核零漏项，并核查自包含 HTML 报告已嵌入全部建结差异、印章去色复原、缺详图与注意事项高清截图。
+4. **Layer-4（220-DPI 局部高清目视）**：必看斜翼/折形/八角墙与探索者 `|×|` 墙洞、基础条基上下对齐、实虚模板、加粗梁内吊筋、语义分色板筋、开洞/扶梯符号、大样剖面与标高尺寸、层高表净空；若目标 DXF 被 AutoCAD 锁定，递增版本号（`_v2.dxf`）输出。
